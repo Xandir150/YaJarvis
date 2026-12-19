@@ -50,7 +50,10 @@ pub struct Pending {
 }
 
 pub fn arch() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
+    // Станция 1 (Android 6): свои сборки с NDK, musl-пакеты для Linux-станций туда не годятся.
+    if cfg!(all(target_os = "android", target_arch = "aarch64")) {
+        "android-arm64"
+    } else if cfg!(target_arch = "aarch64") {
         "arm64"
     } else if cfg!(target_arch = "arm") {
         "armv7"
