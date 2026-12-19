@@ -476,6 +476,13 @@ async fn sync_once(
                 let msg_type = v["type"].as_str().unwrap_or("");
                 if msg_type == "result" {
                     let id = v["id"].as_u64().unwrap_or(0);
+                    if id == 10 {
+                        // журнал ядра: иначе не понять, почему Tehdom не видит колонку
+                        match v["error"]["code"].as_str().filter(|_| v["success"] != true) {
+                            Some(code) => eprintln!("Home Assistant: подписка на голосовые просьбы отклонена ({code})"),
+                            None => eprintln!("Home Assistant: подписка на голосовые просьбы принята"),
+                        }
+                    }
                     if v["success"] != true {
                         pending_refresh.remove(&id);
                         continue;
