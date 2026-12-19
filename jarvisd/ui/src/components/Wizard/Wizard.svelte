@@ -1,1301 +1,617 @@
 <script>
-  import { onDestroy, onMount } from "svelte";
-  import ServiceEditor from "#components/ServiceEditor/ServiceEditor.svelte";
-  import VpnSubscriptions from "#components/ServiceEditor/VpnSubscriptions.svelte";
+  import { onDestroy, onMount, tick } from "svelte";
+  import { goto } from "$app/navigation";
+  import { page } from "$app/state";
   import { api, icon, toast } from "#helpers/core.js";
-  import { getService, NET_NAMES } from "#state/connections.js";
-  import { PL, plCatalog, plEnable, plInstall, plInstalled, plLoad, plOfficial, plRepo } from "#state/plugins.js";
-  import { S, reload, speaker, voicePlugin } from "#state/panelState.js";
+  import { connDefs, NET_NAMES } from "#state/connections.js";
+  import { S, reload, speaker } from "#state/panelState.js";
+  import { plCatalog, plInstalled, plInstall, plLoad, plOfficial, plRepo } from "#state/plugins.js";
   import { closeWizard } from "#state/wizard.js";
   import styles from "./Wizard.module.css";
 
-  const STEPS = ["Старт", "VPN", "Голос", "Проверка", "Готово"];
-
-  const VOICES = [
-    {
-      id: "gemini",
-      serviceId: "gemini",
-      title: "Google Gemini",
-      subtitle: "Бесплатный старт по API-ключу",
-      note: "В РФ и РБ работает через VPN",
-    },
-    {
-      id: "chatgpt",
-      serviceId: "chatgpt",
-      title: "ChatGPT (подписка)",
-      subtitle: "Вход в аккаунт Plus / Pro / Go без оплаты API",
-      note: "В РФ и РБ работает через VPN",
-    },
-    {
-      id: "openai",
-      serviceId: "openai",
-      title: "OpenAI API",
-      subtitle: "Прямой GPT-Live по API-ключу",
-      note: "В РФ и РБ работает через VPN",
-    },
-    {
-      id: "grok",
-      serviceId: "grok",
-      title: "xAI Grok",
-      subtitle: "Голос Grok по API-ключу",
-      note: "В РФ и РБ работает через VPN",
-    },
-    {
-      id: "eleven_realtime",
-      serviceId: "elevenlabs",
-      title: "ElevenLabs Live",
-      subtitle: "Реалистичный голос по ключу ElevenLabs",
-      note: "В РФ и РБ работает через VPN",
-    },
+  import { placement } from "./placement.js";
+  const OPTIONAL_EXTENSIONS = [
+    { id: "yandex-music", label: "Яндекс Музыка" },
+    { id: "youtube", label: "YouTube" },
+    { id: "homeassistant", label: "Home Assistant" },
+    { id: "smartlife", label: "Smart Life" },
+    { id: "xiaomi", label: "Xiaomi Home" },
+    { id: "weather", label: "Погода" },
+    { id: "training", label: "Своё слово активации" },
   ];
 
-  // «Голос станции»: штатный голос Яндекса без ключей. Это только озвучка: разговору нужны ещё «мозг» и распознавание речи.
-  const STATION = {
-    title: "Голос станции (Яндекс, Захар)",
-    subtitle: "Озвучка и распознавание речи без ключей",
-    note: "Озвучивает и слушает без ключей; для разговора остаётся подключить только «мозг» — ниже",
-  };
-  const BRAINS = [
-    { id: "gemini", name: "Google Gemini", note: "бесплатный старт по ключу" },
-    { id: "openai", name: "OpenAI", note: "ключ API" },
-    { id: "grok", name: "xAI Grok", note: "ключ API" },
-    { id: "chatgpt", name: "ChatGPT (подписка)", note: "вход в аккаунт" },
-  ];
-  const EARS = [
-    { id: "elevenlabs", name: "ElevenLabs Scribe", note: "по ключу ElevenLabs" },
-    { id: "openai", name: "OpenAI", note: "по ключу API" },
-  ];
+  let { request = null } = $props();
 
-  const OPTIONAL_EXTRAS = [
-    { id: "yandex-music", plugin: "yandex-music", title: "Яндекс Музыка", desc: "Треки, Моя волна и лайки напрямую на колонке." },
-    { id: "youtube", plugin: "youtube", title: "YouTube", desc: "Клипы и подкасты голосом, вход для плейлистов." },
-    { id: "homeassistant", plugin: "home", title: "Home Assistant", desc: "Свет, розетки и сценарии локального умного дома." },
-    { id: "smartlife", plugin: "home", title: "Smart Life", desc: "Устройства Tuya напрямую по локальной сети." },
-  ];
-
-  let { request } = $props();
-
-  let rev = $state(0);
   let step = $state(0);
+  let collapsed = $state(false);
   let lastRequest = null;
-
-  let vpnMode = $state("");
-  let directConfirmed = $state(false);
-  let vpnManualLink = $state("");
-  let vpnManualBusy = $state(false);
-  let vpnSwitchOpen = $state(false);
-  let vpnCheck = $state.raw(null);
-  let vpnCheckSig = $state("");
-  let vpnPluginBusy = $state(false);
-  let pluginsLoading = $state(PL.data === null);
-
-  let selectedVoice = $state("");
-  let netCheck = $state.raw(null);
-  let netCheckSig = $state("");
-  let savingProfile = $state(false);
+  let hw = $state.raw(null);
+  let hwLoading = $state(false);
+  let hwError = $state("");
+  let netBusy = $state(false);
+  let netResults = $state.raw(null);
+  let vpnBusy = $state(false);
   let finishing = $state(false);
-
-  // «Голос станции» + свой «мозг» и распознавание речи (профиль «Свой пайплайн»)
-  let pipeline = $state(false);
-  let stationVoice = $state("zahar");
-  let stationVoices = $state.raw([]);
-  let stationVoicesError = $state("");
-  let previewing = $state("");
-  let brainChoice = $state("");
-  let earChoice = $state("");
-  let pipeEditor = $state("");
-  let installingVosk = $state(false);
-
-  let optionalServiceId = $state("");
-  let installingOpt = $state("");
-
+  let spotlight = $state.raw(null);
+  let rev = $state(0);
   let pollTimer = null;
 
-  let snapshot = $derived.by(() => {
-    void rev;
-    return $speaker || S;
-  });
-
-  let isReopen = $derived(Boolean(snapshot.settings?.onboarded));
-
-  let vpnPluginInstalled = $derived.by(() => {
+  let snap = $derived($speaker || S);
+  let isReopen = $derived(Boolean(snap?.settings?.onboarded));
+  let vpnPlugin = $derived.by(() => {
     void rev;
     return plInstalled("vpn");
   });
+  let vpnState = $derived(snap?.vless || {});
+  let subs = $derived(snap?.vpn_subscriptions || []);
 
-  let vpnPluginActive = $derived(Boolean(vpnPluginInstalled?.enabled));
-
-  let vpnSig = $derived.by(() => {
-    const v = snapshot.vless || {};
-    return `${vpnMode}|${v.set ? 1 : 0}|${v.host || ""}|${v.port || 0}|${v.name || ""}|${vpnPluginActive ? 1 : 0}`;
+  let voiceServices = $derived.by(() => {
+    void snap;
+    return connDefs().filter((svc) => svc.group === "voice");
   });
+  let connectedVoices = $derived(voiceServices.filter((svc) => svc.on));
+  let enabledPluginCount = $derived((snap?.plugins?.enabled || []).length);
 
-  let voiceServiceEntries = $derived.by(() => {
-    void rev;
-    void snapshot;
-    return VOICES.map((v) => ({
-      ...v,
-      service: getService(v.serviceId),
-    }));
-  });
+  const stepMeta = [
+    { short: "Колонка", title: "Колонка и микрофоны", targets: ["#nav .open-preferences", ".phone-dock a[href='/speaker']", ".mobile-setting"], route: () => "/" },
+    { short: "Сеть", title: "VPN по желанию", targets: ["#vless", "#wg-file", ".vpn-choices", "#plugin-enabled", ".cat-search input"], route: () => vpnPlugin?.enabled ? "/plugins/vpn" : "/plugins" },
+    { short: "Голос", title: "Подключите ассистента", targets: ["#cg-in", ".cn-body input", "#svc-chatgpt", "#svc-gemini", "#conns button"], route: () => "/connections" },
+    { short: "Проверка", title: "Проверьте связь", targets: ["#conn-net"], route: () => "/connections" },
+    { short: "Активация", title: "Отклик на имя", targets: ["#speaker-wake_reply_enabled", "#wake-reply-sound"], route: () => "/speaker#wake" },
+    { short: "Город", title: "Укажите город", targets: ["#s-city"], route: () => "/speaker#system" },
+    { short: "Время", title: "Часовой пояс", targets: ["#s-tz"], route: () => "/speaker#system" },
+    { short: "Плагины", title: "Выберите плагины", targets: [".cat-search input"], route: () => "/plugins" },
+    { short: "Проверка голоса", title: "Попробуйте команду", targets: ["#say", "#talk", ".chat-profile"], route: () => "/" },
+  ];
+  const TOTAL_STEPS = stepMeta.length;
+  let card = $state();
+  let position = $state.raw(null);
+  let frame;
+  let focusTarget = false;
+  let focusAttempts = 0;
+  let settleTimers = [];
+  let navigatingByWizard = $state(false);
+  let navSeq = 0;
+  let baseline = $state({ voiceCount: 0, city: "", tz: "", netOk: false });
+  let needsReturn = $derived(page.url.pathname + page.url.hash !== stepMeta[step].route()
+    && !(step === 2 && page.url.pathname.startsWith("/connections/")));
 
-  let configuredVoiceIds = $derived(
-    voiceServiceEntries.filter((v) => Boolean(v.service?.item?.on)).map((v) => v.serviceId),
-  );
+  function clearSettleTimers() {
+    for (const timer of settleTimers) clearTimeout(timer);
+    settleTimers = [];
+  }
 
-  let activeVoiceEntry = $derived.by(() => {
-    if (selectedVoice) {
-      return voiceServiceEntries.find((v) => v.id === selectedVoice) || null;
+  function scheduleSettleRefreshes() {
+    clearSettleTimers();
+    for (const delay of [60, 220, 550, 950]) {
+      settleTimers.push(setTimeout(measureSpotlight, delay));
     }
-    const profile = (snapshot.profiles || []).find((p) => p.id === snapshot.active) || snapshot.profiles?.[0];
-    const fromProfile = voiceServiceEntries.find((v) => (v.id === profile?.engine || v.serviceId === profile?.engine) && v.service?.item?.on);
-    if (fromProfile) return fromProfile;
-    return voiceServiceEntries.find((v) => v.service?.item?.on) || null;
-  });
+  }
 
-  let brainOptions = $derived.by(() => {
-    void rev;
-    void snapshot;
-    return [
-      ...BRAINS.map((b) => ({ ...b, kind: "service", ready: Boolean(getService(b.id)?.item?.on) })),
-      ...(snapshot.text_plugins || []).map((p) => ({ id: p.id, name: p.name || p.id, note: "плагин", kind: "plugin", ready: true })),
-    ];
-  });
-
-  let earOptions = $derived.by(() => {
-    void rev;
-    void snapshot;
-    return [
-      { id: "station", name: "Распознавание станции (Яндекс)", note: "без ключей", kind: "builtin", ready: true },
-      ...EARS.map((b) => ({ ...b, kind: "service", ready: Boolean(getService(b.id)?.item?.on) })),
-      ...(snapshot.stt_plugins || []).map((p) => ({ id: p.id, name: p.name || p.id, note: "локальный плагин", kind: "plugin", ready: true })),
-    ];
-  });
-
-  let brainPick = $derived(
-    brainOptions.find((o) => o.id === brainChoice && o.ready) || brainOptions.find((o) => o.ready) || null,
-  );
-  let earPick = $derived(
-    earOptions.find((o) => o.id === earChoice && o.ready) || earOptions.find((o) => o.ready) || null,
-  );
-  let pipelineReady = $derived(Boolean(brainPick && earPick));
-  let voskPlugin = $derived.by(() => {
-    void rev;
-    return { installed: plInstalled("vosk"), official: plOfficial("vosk") };
-  });
-  let stationVoiceInfo = $derived(stationVoices.find((v) => v.id === stationVoice) || null);
-  // Сервисы по ключу, которые входят в цепочку: их проверяем живым запросом. Локальные плагины сети не требуют.
-  let chainServiceIds = $derived(
-    [...new Set([brainPick, earPick].filter((o) => o?.kind === "service").map((o) => o.id))],
-  );
-  let checkIds = $derived(pipeline ? chainServiceIds : configuredVoiceIds);
-
-  let pipelineEditor = $derived.by(() => {
-    void rev;
-    void snapshot;
-    return pipeEditor ? getService(pipeEditor) : null;
-  });
-
-  let selectedServiceEditor = $derived.by(() => {
-    void rev;
-    void snapshot;
-    if (!selectedVoice) return null;
-    return getService(voicePlugin(selectedVoice));
-  });
-
-  let optionalEditor = $derived.by(() => {
-    void rev;
-    void snapshot;
-    return optionalServiceId ? getService(optionalServiceId) : null;
-  });
-
-  let checkSig = $derived.by(() => {
-    const v = snapshot.vless || {};
-    const vpnFlag = vpnMode === "need" ? "need" : "direct";
-    const keysSig = checkIds.map((id) => {
-      const svc = getService(id);
-      const useVpn = snapshot.vpn?.[id] !== false ? "1" : "0";
-      return `${id}:${svc?.item?.state || ""}:v${useVpn}`;
-    }).join(",");
-    return `${vpnFlag}|${v.set ? 1 : 0}|${v.host || ""}|${v.port || 0}|${keysSig}`;
-  });
-
-  let vpnFreshOk = $derived(
-    vpnMode === "need"
-      && Boolean(snapshot.vless?.set)
-      && Boolean(vpnCheck && !vpnCheck.pending && vpnCheck.ok && vpnCheckSig === vpnSig),
-  );
-
-  let step1Unlocked = $derived(
-    vpnMode === "need"
-      ? vpnFreshOk
-      : vpnMode === "direct"
-        ? directConfirmed
-        : false,
-  );
-
-  let step2Unlocked = $derived(pipeline ? pipelineReady : configuredVoiceIds.length > 0);
-
-  let verifiedVoiceEntries = $derived.by(() => {
-    const results = netCheck && !netCheck.pending && netCheckSig === checkSig ? netCheck.results : null;
-    if (!results) return [];
-    return checkIds.map((id) => [id, results[id] || null]);
-  });
-
-  // Цепочка только из локальных частей (плагины): проверять по сети нечего.
-  let step3Unlocked = $derived(
-    pipeline && pipelineReady && checkIds.length === 0
-      ? true
-      : verifiedVoiceEntries.length > 0
-        && verifiedVoiceEntries.every(([, r]) => Boolean(r && r.ok === true)),
-  );
-
-  let highestUnlocked = $derived.by(() => {
-    if (!step1Unlocked) return 1;
-    if (!step2Unlocked) return 2;
-    if (!step3Unlocked) return 3;
-    return 4;
-  });
+  function hasOkNet(results) {
+    return Boolean(results && Object.values(results).some((r) => r?.ok));
+  }
 
   $effect(() => {
     if (!request || request === lastRequest) return;
     lastRequest = request;
-    const target = Number.isInteger(request.step) ? request.step : 0;
-    step = Math.max(0, Math.min(STEPS.length - 1, target));
+    const initial = Number.isInteger(request.step) ? request.step : 0;
+    const clamped = Math.max(0, Math.min(TOTAL_STEPS - 1, initial));
+    collapsed = false;
+    void openStep(clamped);
   });
 
   $effect(() => {
-    if (vpnMode === "" && (snapshot.vless?.set || (snapshot.vpn_subscriptions || []).length > 0)) {
-      vpnMode = "need";
-    }
+    void step;
+    void collapsed;
+    void card;
+    void needsReturn;
+    void page.url.pathname;
+    void page.url.hash;
+    scheduleSpotlightRefresh();
   });
 
   $effect(() => {
-    if (vpnCheck && !vpnCheck.pending && vpnCheckSig !== vpnSig) {
-      vpnCheck = null;
-    }
-  });
-
-  $effect(() => {
-    if (netCheck && !netCheck.pending && netCheckSig !== checkSig) {
-      netCheck = null;
-    }
-  });
-
-  $effect(() => {
-    const waitingAuth = Boolean(snapshot.chatgpt?.login?.code)
-      || Boolean(snapshot.youtube?.account?.code)
-      || Boolean(snapshot.smartlife?.login?.code)
-      || Boolean(snapshot.xiaomi?.login?.code)
-      || Boolean(snapshot.vless?.set && !snapshot.vless?.host && !snapshot.vless?.error);
-    clearInterval(pollTimer);
-    if (waitingAuth) {
-      pollTimer = setInterval(() => {
-        void refreshWizard();
-      }, 2500);
-    }
-    return () => clearInterval(pollTimer);
-  });
-
-  $effect(() => {
-    if (step === 4 && !PL.official.items?.length) {
-      void plCatalog(true).finally(() => {
-        rev += 1;
+    if (collapsed || navigatingByWizard || !lastRequest) return;
+    if (step === 1 && vpnPlugin?.enabled && page.url.pathname === "/plugins") {
+      focusTarget = true;
+      focusAttempts = 0;
+      void navigateIfNeeded("/plugins/vpn").then(() => {
+        scheduleSettleRefreshes();
       });
+    }
+  });
+
+  $effect(() => {
+    if (collapsed || navigatingByWizard || !lastRequest) return;
+    const path = page.url.pathname;
+    const hash = page.url.hash;
+    const voiceCount = connectedVoices.length;
+    const netOk = hasOkNet(netResults);
+    const city = (snap?.settings?.city || "").trim();
+    const tz = snap?.settings?.timezone || "";
+    if (step === 0 && path === "/speaker") {
+      void openStep(1);
+    } else if (step === 1 && path === "/connections") {
+      void openStep(2);
+    } else if (step === 2 && voiceCount > baseline.voiceCount) {
+      void openStep(3);
+    } else if (step === 3 && ((netOk && !baseline.netOk) || (path === "/speaker" && hash === "#wake"))) {
+      void openStep(4);
+    } else if (step === 4 && path === "/speaker" && hash === "#system") {
+      void openStep(5);
+    } else if (step === 5 && city && city !== baseline.city) {
+      void openStep(6);
+    } else if (step === 6 && tz && tz !== baseline.tz) {
+      void openStep(7);
+    } else if (step === 7 && path === "/") {
+      void openStep(8);
     }
   });
 
   onMount(() => {
-    const current = (snapshot.profiles || []).find((p) => p.id === snapshot.active) || snapshot.profiles?.[0];
-    if (current?.engine === "classic" && current.tts_engine === "station") {
-      pipeline = true;
-      stationVoice = current.tts_voice || "zahar";
-      brainChoice = current.llm_engine || "";
-      earChoice = current.stt_engine || "";
-      void loadStationVoices();
-    }
-    void plLoad().finally(() => {
-      pluginsLoading = false;
-      rev += 1;
-    });
-    void plCatalog(false).finally(() => {
-      rev += 1;
-    });
+    void plLoad().finally(() => { rev += 1; });
+    void plCatalog(false).finally(() => { rev += 1; });
+    void checkHardware();
+    const update = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(measureSpotlight);
+    };
+    const observer = new MutationObserver(update);
+    observer.observe(document.body, { childList: true, subtree: true });
+    window.visualViewport?.addEventListener("resize", update);
+    addEventListener("resize", update);
+    document.addEventListener("scroll", update, { passive: true, capture: true });
+    return () => {
+      clearTimeout(pollTimer);
+      clearSettleTimers();
+      observer.disconnect();
+      window.visualViewport?.removeEventListener("resize", update);
+      cancelAnimationFrame(frame);
+      removeEventListener("resize", update);
+      document.removeEventListener("scroll", update, { capture: true });
+    };
   });
 
   onDestroy(() => {
-    clearInterval(pollTimer);
+    clearTimeout(pollTimer);
+    clearSettleTimers();
   });
 
-  async function refreshWizard() {
-    await reload();
-    await plLoad();
-    rev += 1;
+  function currentUrl() {
+    return page.url.pathname + page.url.hash;
   }
 
-  function pickVpnMode(mode) {
-    vpnMode = mode;
-    vpnCheck = null;
-    if (mode === "direct") {
-      directConfirmed = false;
+  async function navigateIfNeeded(targetUrl) {
+    if (!targetUrl || currentUrl() === targetUrl) return;
+    await goto(targetUrl, { keepFocus: false }).catch(() => {});
+  }
+
+  async function openStep(index) {
+    const next = Math.max(0, Math.min(TOTAL_STEPS - 1, index));
+    const seq = ++navSeq;
+    navigatingByWizard = true;
+    step = next;
+    focusTarget = true;
+    focusAttempts = 0;
+    clearSettleTimers();
+    await navigateIfNeeded(stepMeta[next].route());
+    await tick();
+    if (seq !== navSeq) return;
+    baseline = {
+      voiceCount: connectedVoices.length,
+      city: (snap?.settings?.city || "").trim(),
+      tz: snap?.settings?.timezone || "",
+      netOk: hasOkNet(netResults),
+    };
+    navigatingByWizard = false;
+    card?.querySelector("[data-guide-body]")?.scrollTo(0, 0);
+    scheduleSpotlightRefresh();
+    scheduleSettleRefreshes();
+  }
+
+  function scheduleSpotlightRefresh() {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(measureSpotlight, 60);
+  }
+
+  function measureSpotlight() {
+    const target = !collapsed && !needsReturn && card && stepMeta[step].targets
+      .map(selector => document.querySelector(selector))
+      .find(node => node instanceof HTMLElement && node.offsetWidth && node.offsetHeight);
+    if (!target) { position = spotlight = null; return; }
+    const width = document.documentElement.clientWidth;
+    const height = Math.min(innerHeight, window.visualViewport?.height || innerHeight);
+    const container = target.closest(".settings-frame.overlay #view");
+    const clip = container?.getBoundingClientRect();
+    const clipLeft = clip ? Math.max(0, clip.left) : 0;
+    const clipTop = clip ? Math.max(0, clip.top) : 0;
+    const clipRight = clip ? Math.min(width, clip.right) : width;
+    const clipBottom = clip ? Math.min(height, clip.bottom) : height;
+    const fits = (r) =>
+      r.top >= clipTop && r.bottom <= clipBottom && r.left >= clipLeft && r.right <= clipRight;
+
+    let rect = target.getBoundingClientRect();
+    if (focusTarget && focusAttempts < 8) {
+      if (focusAttempts === 0 || !fits(rect)) {
+        target.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+        rect = target.getBoundingClientRect();
+      }
+      focusAttempts += 1;
+      if (fits(rect)) {
+        focusTarget = false;
+      }
     }
-  }
-
-  async function ensureVpnPlugin() {
-    if (vpnPluginBusy) return;
-    vpnPluginBusy = true;
-    try {
-      if (vpnPluginInstalled && !vpnPluginInstalled.enabled) {
-        await plEnable("vpn", true, refreshWizard);
+    if (!fits(rect)) {
+      position = spotlight = null;
+      return;
+    }
+    let nextPos = placement(rect, width, height, card.offsetWidth);
+    if (!nextPos) {
+      if (width >= 861) {
+        const onRight = rect.left + rect.width / 2 > width / 2;
+        nextPos = {
+          left: onRight ? 10 : Math.max(10, width - 10 - card.offsetWidth),
+          bottom: 10,
+          maxHeight: height - 20,
+          arrow: onRight ? "left" : "right",
+        };
       } else {
-        const repo = plOfficial("vpn")?.repo || plRepo();
-        await plInstall(repo, "vpn", refreshWizard);
-      }
-    } finally {
-      vpnPluginBusy = false;
-    }
-  }
-
-  async function saveManualVpnLink() {
-    const link = vpnManualLink.trim();
-    if (!link) {
-      toast("Вставьте ссылку vless://, socks5:// или http://", true);
-      return;
-    }
-    vpnManualBusy = true;
-    try {
-      await api("PUT", "/api/vless", { link });
-      vpnManualLink = "";
-      vpnSwitchOpen = false;
-      vpnCheck = null;
-      toast("Ссылка VPN сохранена — теперь нажмите «Проверить VPN»");
-      await refreshWizard();
-    } catch (error) {
-      toast(error.message, true);
-    } finally {
-      vpnManualBusy = false;
-    }
-  }
-
-  async function clearVpnLink() {
-    vpnManualBusy = true;
-    try {
-      await api("PUT", "/api/vless", { link: "" });
-      vpnCheck = null;
-      toast("VPN отключён");
-      await refreshWizard();
-    } catch (error) {
-      toast(error.message, true);
-    } finally {
-      vpnManualBusy = false;
-    }
-  }
-
-  async function runVpnTest() {
-    const sig = vpnSig;
-    vpnCheck = { pending: true };
-    vpnCheckSig = sig;
-    try {
-      const results = await api("POST", "/api/test/net", { only: "vpn" });
-      const vpn = results?.vpn || { ok: false, error: "Колонка не вернула результат проверки VPN" };
-      if (vpnCheckSig !== sig || vpnSig !== sig) return;
-      vpnCheck = { pending: false, ...vpn };
-      if (vpn.ok) {
-        toast(`VPN работает (${vpn.ms} мс)`);
-      } else {
-        toast(vpn.error || "VPN не отвечает", true);
-      }
-    } catch (error) {
-      if (vpnCheckSig !== sig) return;
-      vpnCheck = { pending: false, ok: false, error: error.message };
-      toast(error.message, true);
-    }
-  }
-
-  async function loadStationVoices() {
-    if (stationVoices.length) return;
-    try {
-      const data = await api("GET", "/api/tts/voices?provider=station");
-      stationVoices = data.voices || [];
-      stationVoicesError = "";
-    } catch (error) {
-      stationVoicesError = error.message;
-    }
-  }
-
-  function pickStationTile() {
-    pipeline = true;
-    selectedVoice = "";
-    void loadStationVoices();
-  }
-
-  function pickServiceTile(id) {
-    pipeline = false;
-    selectedVoice = id;
-  }
-
-  // Клик по голосу выбирает его и сразу проигрывает пробу («Привет, я Джарвис.» + об эмоциях): тот же механизм, что в профиле.
-  async function pickStationVoice(id) {
-    stationVoice = id;
-    previewing = id;
-    try {
-      await api("POST", "/api/preview", { voice: id, engine: "classic", mode: "classic", tts_engine: "station", tts_model: "" });
-    } catch (error) {
-      if (previewing === id) toast(error.message, true);
-    } finally {
-      if (previewing === id) previewing = "";
-    }
-  }
-
-  function chooseBrain(option) {
-    if (option.ready) {
-      brainChoice = option.id;
-      pipeEditor = "";
-    } else {
-      pipeEditor = option.id;
-    }
-  }
-
-  function chooseEar(option) {
-    if (option.ready) {
-      earChoice = option.id;
-      pipeEditor = "";
-    } else {
-      pipeEditor = option.id;
-    }
-  }
-
-  async function setupVosk() {
-    installingVosk = true;
-    try {
-      const installed = plInstalled("vosk");
-      if (!installed && voskPlugin.official) {
-        await plInstall(voskPlugin.official.repo || plRepo(), "vosk", refreshWizard);
-      } else if (installed && !installed.enabled) {
-        await plEnable("vosk", true, refreshWizard);
-      }
-    } finally {
-      installingVosk = false;
-    }
-  }
-
-  async function applyPipelineAndGoVerify() {
-    if (!pipelineReady) {
-      toast("Подключите «мозг» и распознавание речи", true);
-      return;
-    }
-    savingProfile = true;
-    try {
-      const current = snapshot.profiles?.find((p) => p.id === snapshot.active) || snapshot.profiles?.[0];
-      if (!current) throw new Error("Нет профиля ассистента");
-      await api("PUT", "/api/profile", {
-        ...current,
-        mode: "classic",
-        engine: "classic",
-        stt_engine: earPick.id,
-        stt_model: "",
-        llm_engine: brainPick.id,
-        llm_plugin: brainPick.kind === "plugin" ? brainPick.id : "",
-        llm_model: "",
-        tts_engine: "station",
-        tts_model: "",
-        tts_voice: stationVoice,
-        voice: stationVoice,
-        live_model: "",
-        gemini_models: [],
-      });
-      await reload();
-      rev += 1;
-      netCheck = null;
-      step = 3;
-    } catch (error) {
-      toast(error.message, true);
-    } finally {
-      savingProfile = false;
-    }
-  }
-
-  async function applyProfileAndGoVerify(preferredEngine) {
-    if (pipeline) return applyPipelineAndGoVerify();
-    const chosen = preferredEngine || activeVoiceEntry?.id || "";
-    const entry = voiceServiceEntries.find((v) => v.id === chosen && v.service?.item?.on)
-      || voiceServiceEntries.find((v) => v.service?.item?.on);
-    if (!entry) {
-      toast("Сначала настройте хотя бы одного голосового ассистента", true);
-      return;
-    }
-    savingProfile = true;
-    try {
-      const current = snapshot.profiles?.find((p) => p.id === snapshot.active) || snapshot.profiles?.[0];
-      if (current && current.engine !== entry.id) {
-        await api("PUT", "/api/profile", {
-          ...current,
-          engine: entry.id,
-          mode: "live",
-          voice: "",
-          live_model: "",
-        });
-        await reload();
-        rev += 1;
-      }
-      netCheck = null;
-      step = 3;
-    } catch (error) {
-      toast(error.message, true);
-    } finally {
-      savingProfile = false;
-    }
-  }
-
-  async function runVoiceTest() {
-    const sig = checkSig;
-    netCheck = { pending: true };
-    netCheckSig = sig;
-    try {
-      const results = await api("POST", "/api/test/net", {});
-      if (netCheckSig !== sig || checkSig !== sig) return;
-      netCheck = { pending: false, results: results || {} };
-      const allOk = checkIds.length > 0
-        && checkIds.every((id) => results?.[id]?.ok === true);
-      if (allOk) {
-        toast("Проверка пройдена — колонка готова!");
-      } else {
-        const failed = checkIds.filter((id) => !results?.[id]?.ok);
-        toast(`Проблема со связью: ${failed.map((id) => NET_NAMES[id] || id).join(", ")}`, true);
-      }
-    } catch (error) {
-      if (netCheckSig !== sig) return;
-      const errMap = {};
-      for (const id of checkIds) {
-        errMap[id] = { ok: false, error: error.message };
-      }
-      netCheck = { pending: false, results: errMap };
-      toast(error.message, true);
-    }
-  }
-
-  function isRegionOrProxyError(msg) {
-    const text = String(msg || "").toLowerCase();
-    return text.includes("регион")
-      || text.includes("location is not supported")
-      || text.includes("country")
-      || text.includes("403")
-      || text.includes("vpn")
-      || text.includes("vless")
-      || text.includes("proxy")
-      || text.includes("туннел")
-      || text.includes("соединен")
-      || text.includes("таймаут");
-  }
-
-  function jumpToFixVpn() {
-    vpnMode = "need";
-    vpnSwitchOpen = true;
-    vpnCheck = null;
-    step = 1;
-  }
-
-  function jumpToFixVoice(serviceId) {
-    if (pipeline) {
-      pipeEditor = serviceId;
-      step = 2;
-      return;
-    }
-    const match = VOICES.find((v) => v.serviceId === serviceId);
-    selectedVoice = match ? match.id : serviceId;
-    step = 2;
-  }
-
-  async function handleOptionalAction(opt) {
-    void rev;
-    const installed = plInstalled(opt.plugin);
-    if (!installed) {
-      const cat = plOfficial(opt.plugin);
-      if (!cat) {
-        toast("Откройте раздел «Подключения» после мастера, чтобы поставить этот плагин", true);
+        collapsed = true;
+        spotlight = null;
         return;
       }
-      installingOpt = opt.id;
-      try {
-        await plInstall(cat.repo || plRepo(), opt.plugin, refreshWizard);
-        if (getService(opt.id)) {
-          optionalServiceId = opt.id;
-        }
-      } finally {
-        installingOpt = "";
-      }
-      return;
     }
-    if (!installed.enabled) {
-      installingOpt = opt.id;
-      try {
-        await plEnable(opt.plugin, true, refreshWizard);
-      } finally {
-        installingOpt = "";
-      }
-    }
-    optionalServiceId = opt.id;
+    position = nextPos;
+    spotlight = { top: rect.top - 4, left: rect.left - 4, width: rect.width + 8, height: rect.height + 8 };
   }
 
-  async function finishWizard(skipped = false) {
+  async function checkHardware() {
+    if (hwLoading) return;
+    hwLoading = true;
+    hwError = "";
+    try {
+      hw = await api("GET", "/api/logs/hardware");
+    } catch (error) {
+      hwError = error?.message || "Не удалось получить диагностику";
+    } finally {
+      hwLoading = false;
+    }
+  }
+
+  async function runNetCheck() {
+    if (netBusy) return;
+    netBusy = true;
+    try {
+      netResults = await api("POST", "/api/test/net", {});
+      const keys = Object.keys(netResults || {});
+      if (!keys.length) {
+        toast("Нет настроенных ключей для проверки", true);
+      } else {
+        const failed = keys.filter((k) => !netResults[k]?.ok);
+        toast(failed.length ? `Нет связи: ${failed.map((k) => NET_NAMES[k] || k).join(", ")}` : "Связь со всеми сервисами есть", failed.length > 0);
+      }
+    } catch (error) {
+      toast(error?.message || "Ошибка проверки связи", true);
+    } finally {
+      netBusy = false;
+    }
+  }
+
+  async function installVpnPlugin() {
+    if (vpnBusy) return;
+    vpnBusy = true;
+    try {
+      const cat = plOfficial("vpn");
+      await plInstall(cat?.repo || plRepo(), "vpn", async () => {
+        await reload();
+        await plLoad();
+        rev += 1;
+      });
+      rev += 1;
+      if (plInstalled("vpn")?.enabled) {
+        await navigateIfNeeded("/plugins/vpn");
+      }
+    } finally {
+      vpnBusy = false;
+    }
+  }
+
+  async function finishTour(skipped = false) {
     if (finishing) return;
     finishing = true;
     try {
-      await api("POST", "/api/onboarded");
-      await reload();
-      toast(skipped ? "Настройку можно продолжить в разделе «Подключения»." : "Всё готово! Можете общаться с Джарвисом.");
+      if (!isReopen || !skipped) {
+        await api("POST", "/api/onboarded");
+        await reload();
+      }
+      toast(skipped ? "Знакомство отложено — можно открыть его позже в «Обслуживании»" : "Мастер завершён! Можно общаться с Джарвисом.");
       closeWizard();
     } catch (error) {
-      toast(error.message, true);
+      toast(error?.message || "Не удалось сохранить статус", true);
     } finally {
       finishing = false;
     }
   }
 
-  function goToStep(target) {
-    if (target <= step || target <= highestUnlocked) {
-      step = target;
+  function dismiss() {
+    if (isReopen) {
+      closeWizard();
+    } else {
+      void finishTour(true);
     }
   }
+
+  let vqeStatus = $derived.by(() => {
+    if (!hw) return hwError ? { cls: "kvWarn", text: hwError } : { cls: "", text: hwLoading ? "Проверяю…" : "Не проверено" };
+    if (hw.vqe?.fallback_raw) return { cls: "kvWarn", text: "Резервный RAW (без шумоподавления)" };
+    if (hw.mic?.muted) return { cls: "kvWarn", text: "Микрофон отключён кнопкой" };
+    if (hw.mic?.online === false) return { cls: "kvBad", text: "Поток микрофона неактивен" };
+    return { cls: "kvOk", text: "VQE активен, микрофоны в норме" };
+  });
+
+  let bridgeStatus = $derived.by(() => {
+    if (!hw) return snap?.settings?.standalone_no_alice ? "Без Алисы (автономно)" : "AliceBridge";
+    if (hw.no_alice) return "Без Алисы (автономный режим)";
+    return hw.alice_running === false ? "AliceBridge · Алиса остановлена" : "AliceBridge · штатная Алиса активна";
+  });
+
+  let vpnSummary = $derived.by(() => {
+    if (vpnState?.error) return { cls: "kvBad", text: `Ошибка: ${vpnState.error}` };
+    if (vpnState?.set) {
+      const ok = vpnState.handshake || vpnState.tcp_tunnel_health?.status === "traffic_ok";
+      return {
+        cls: ok ? "kvOk" : "",
+        text: ok ? `Подключён (${vpnState.name || vpnState.host || "VPN"})` : `Задан (${vpnState.name || vpnState.host || "проверка"})`,
+      };
+    }
+    if (subs.length) return { cls: "", text: `Подписок: ${subs.length}` };
+    return { cls: "", text: "Не используется (прямое соединение)" };
+  });
 </script>
 
-<div class="wiz" role="dialog" aria-modal="true" aria-label="Мастер настройки YaJarvis">
-  <div class="wiz-card">
-    <div class="wz-top">
-      <div class="wz-dots" role="tablist" aria-label="Шаги настройки">
-        {#each STEPS as label, index}
-          {@const locked = index > step && index > highestUnlocked}
-          <button
-            type="button"
-            class={["wz-dot", { on: step === index, done: index < step && (index !== 1 || step1Unlocked) && (index !== 2 || step2Unlocked) && (index !== 3 || step3Unlocked), [styles.dotLocked]: locked }]}
-            disabled={locked}
-            onclick={() => goToStep(index)}
-          >
-            <i></i><span>{label}</span>
-          </button>
-        {/each}
-      </div>
-      {#if isReopen}
-        <button type="button" class="btn sm ghost" onclick={closeWizard}>Закрыть</button>
-      {:else}
-        <button type="button" class="btn sm ghost" disabled={finishing} onclick={() => finishWizard(true)}>Настроить позже</button>
-      {/if}
-    </div>
+<div class={styles.wizRoot} data-wizard-tour={collapsed ? "collapsed" : "open"}>
+  {#if !collapsed && spotlight}
+    <div
+      class={styles.spotlight}
+      data-side={position?.arrow}
+      aria-hidden="true"
+      style:top={`${spotlight.top}px`}
+      style:left={`${spotlight.left}px`}
+      style:width={`${spotlight.width}px`}
+      style:height={`${spotlight.height}px`}
+    ></div>
+  {/if}
 
-    <div class="wz-body">
-      {#if step === 0}
-        <div class={styles.heroCard}>
-          <span class="orb big" aria-hidden="true"><i></i></span>
-          <h1>Настроим Джарвиса за 3 понятных шага</h1>
-          <p class={styles.heroSub}>
-            Спокойно пройдём всё по очереди: сначала сеть и VPN, затем голос и ключ ИИ, а в конце сразу проверим, что колонка отвечает.
-          </p>
-        </div>
-
-        <div class={styles.milestones}>
-          <div class={styles.milestone}>
-            <span class={styles.stepNum}>1</span>
-            <b>Сеть и VPN</b>
-            <span>Подключим обход блокировок для РФ и РБ или выберем прямой выход, если вы в другой стране.</span>
-          </div>
-          <div class={styles.milestone}>
-            <span class={styles.stepNum}>2</span>
-            <b>Голос и ключ ИИ</b>
-            <span>Выберете одного ассистента — например Gemini или ChatGPT — и вставите ключ или войдёте в аккаунт.</span>
-          </div>
-          <div class={styles.milestone}>
-            <span class={styles.stepNum}>3</span>
-            <b>Живая проверка</b>
-            <span>Нажмёте «Проверить» — колонка сама убедится, что ключ принят и регион не блокируется.</span>
-          </div>
-        </div>
-
-        <div class={styles.guardNote}>
-          {@html icon("shield")}
-          <span>Лишних настроек здесь нет — только самое нужное. Кнопка «Далее» откроется на каждом шаге только после проверки.</span>
-        </div>
-
-      {:else if step === 1}
-        <h1>Шаг 1 из 3 · Нужен ли колонке VPN?</h1>
-        <p>Зарубежные ИИ (Gemini, ChatGPT, OpenAI, Grok, ElevenLabs) блокируют запросы из России и Беларуси.</p>
-
-        <div class={styles.choiceGrid}>
-          <button
-            type="button"
-            class={[styles.choiceCard, { [styles.selected]: vpnMode === "need" }]}
-            onclick={() => pickVpnMode("need")}
-          >
-            <div class={styles.choiceHead}>
-              <b>Да, нужен VPN</b>
-              <span class={styles.badge}>Для РФ и РБ</span>
-            </div>
-            <small>Вставлю ссылку подписки или свой сервер VLESS / SOCKS.</small>
-          </button>
-
-          <button
-            type="button"
-            class={[styles.choiceCard, { [styles.selected]: vpnMode === "direct" }]}
-            onclick={() => pickVpnMode("direct")}
-          >
-            <div class={styles.choiceHead}>
-              <b>Нет, VPN не нужен</b>
-            </div>
-            <small>Колонка за пределами РФ/РБ, ИИ открываются напрямую без прокси.</small>
-          </button>
-        </div>
-
-        {#if vpnMode === "need"}
-          <div class={styles.panel}>
-            {#if pluginsLoading && !vpnPluginInstalled}
-              <div class="row"><span class="spin"></span><span class="muted">Проверяю установленный модуль VPN…</span></div>
-            {:else if !vpnPluginActive}
-              <div class={styles.panelHead}>
-                <b>Модуль VPN на колонке</b>
-              </div>
-              <p class="muted">
-                {vpnPluginInstalled ? "Модуль VPN установлен, но сейчас выключен." : "Для работы VLESS нужно установить официальный модуль VPN (займёт пару секунд)."}
-              </p>
-              <button
-                type="button"
-                class={["btn primary", styles.bigBtn, styles.bigBtnWide]}
-                disabled={vpnPluginBusy}
-                onclick={ensureVpnPlugin}
-              >
-                {vpnPluginBusy ? "Применяю…" : vpnPluginInstalled ? "Включить модуль VPN" : "Установить модуль VPN"}
-              </button>
-            {:else}
-              {#if snapshot.vless?.set}
-                <div class={styles.panelHead}>
-                  <b>Выбран сервер: {snapshot.vless.name || snapshot.vless.host || "VPN"}</b>
-                  <button type="button" class="btn sm ghost" onclick={() => { vpnSwitchOpen = !vpnSwitchOpen; }}>
-                    {vpnSwitchOpen ? "Свернуть список" : "Выбрать другой сервер"}
-                  </button>
-                </div>
-                {#if snapshot.vless.host}
-                  <p class="muted">{snapshot.vless.host}:{snapshot.vless.port} · {snapshot.vless.network} + {snapshot.vless.security}</p>
-                {:else}
-                  <p class="muted">{snapshot.vless.error || "VPN запускается, подождите пару секунд…"}</p>
-                {/if}
-              {:else}
-                <div class={styles.panelHead}>
-                  <b>Подключите сервер VPN</b>
-                </div>
-                <p class="muted">Вставьте ссылку подписки ниже — если там один сервер, он включится сам, если несколько — появятся задержки и кнопка «Выбрать».</p>
-              {/if}
-
-              {#if !snapshot.vless?.set || vpnSwitchOpen}
-                <VpnSubscriptions state={snapshot} refresh={refreshWizard} />
-                <details class={styles.manualBox}>
-                  <summary>Нет ссылки на подписку? Вставить один сервер вручную (vless://, socks5://)</summary>
-                  <div class={styles.manualInner}>
-                    <textarea
-                      bind:value={vpnManualLink}
-                      class="code"
-                      placeholder="vless://… · socks5://… · http://…"
-                      spellcheck="false"
-                      aria-label="Ссылка VPN или прокси"
-                    ></textarea>
-                    <div class="row">
-                      <button
-                        type="button"
-                        class="btn primary save"
-                        disabled={vpnManualBusy || !vpnManualLink.trim()}
-                        onclick={saveManualVpnLink}
-                      >
-                        {vpnManualBusy ? "Сохраняю…" : "Сохранить ссылку"}
-                      </button>
-                    </div>
-                  </div>
-                </details>
-              {/if}
-
-              {#if snapshot.vless?.set}
-                <button
-                  type="button"
-                  class={["btn", vpnFreshOk ? "" : "primary", styles.bigBtn, styles.bigBtnWide]}
-                  disabled={Boolean(vpnCheck?.pending)}
-                  onclick={runVpnTest}
-                >
-                  {#if vpnCheck?.pending}
-                    <span class="spin"></span>Проверяю VPN…
-                  {:else}
-                    {@html icon("refresh")} {vpnCheck ? "Проверить VPN ещё раз" : "Проверить VPN"}
-                  {/if}
-                </button>
-              {/if}
-
-              {#if vpnFreshOk}
-                <div class={styles.bannerOk}>
-                  {@html icon("done")}
-                  <div>
-                    <b>VPN работает · {vpnCheck.ms} мс</b>
-                    <small>Туннель проверен — теперь можно переходить к выбору голоса.</small>
-                  </div>
-                </div>
-              {:else if vpnCheck && !vpnCheck.pending && !vpnCheck.ok}
-                <div class={styles.bannerBad}>
-                  <b>VPN не прошёл проверку</b>
-                  <span>{vpnCheck.error || "Трафик через выбранный сервер не прошёл."}</span>
-                  <span>Выберите другой сервер в списке выше и снова нажмите «Проверить VPN».</span>
-                </div>
-              {/if}
-            {/if}
-          </div>
-        {:else if vpnMode === "direct"}
-          <div class={styles.bannerWarn}>
-            <b>Внимание: режим без VPN</b>
-            <p>
-              Если колонка находится в России или Беларуси, серверы Google, OpenAI и ElevenLabs отклонят ключ с ошибкой региона.
-              Если это так — выберите слева вариант «Да, нужен VPN».
-            </p>
-            {#if snapshot.vless?.set}
-              <div class="row">
-                <button type="button" class="btn sm ghost" disabled={vpnManualBusy} onclick={clearVpnLink}>
-                  Отключить сохранённый VPN ({snapshot.vless.name || snapshot.vless.host})
-                </button>
-              </div>
-            {/if}
-            <label class={styles.confirmCheck}>
-              <input type="checkbox" bind:checked={directConfirmed}>
-              <span>Подтверждаю: моя сеть вне РФ/РБ и сервисы работают напрямую без VPN.</span>
-            </label>
-          </div>
-        {/if}
-
-      {:else if step === 2}
-        <h1>Шаг 2 из 3 · Выберите голосового ассистента</h1>
-        <p>Достаточно подключить хотя бы один сервис. Нажмите на него — ниже сразу откроется поле для ключа или вход.</p>
-
-        {#if vpnMode === "need" && !snapshot.vless?.set}
-          <div class={styles.bannerWarn}>
-            <b>VPN выбран, но сервер ещё не подключён</b>
-            <p>Без рабочего сервера VPN ключ Gemini или OpenAI может не сохраниться или сразу выдать ошибку региона.</p>
-            <div class="row">
-              <button type="button" class="btn sm" onclick={jumpToFixVpn}>← Вернуться и выбрать VPN</button>
-            </div>
-          </div>
-        {/if}
-
-        <div class={styles.engineGrid}>
-          <button
-            type="button"
-            class={[styles.engineCard, { [styles.selected]: pipeline, [styles.ready]: pipeline && pipelineReady }]}
-            data-engine="station"
-            onclick={pickStationTile}
-          >
-            <div class={styles.choiceHead}>
-              <b>{STATION.title}</b>
-              {#if pipeline && pipelineReady}<span class={styles.badgeOk}>Готов</span>{:else}<span class={styles.badge}>Без ключей</span>{/if}
-            </div>
-            <small>{STATION.subtitle}</small>
-            <small>{STATION.note}</small>
-          </button>
-          {#each voiceServiceEntries as v (v.id)}
-            {@const ready = Boolean(v.service?.item?.on)}
-            {@const active = !pipeline && selectedVoice === v.id}
+  {#if collapsed}
+    <button
+      type="button"
+      class={styles.pill}
+      onclick={() => {
+        collapsed = false;
+        void openStep(step);
+      }}
+    >
+      <span class={styles.pillDot} aria-hidden="true"></span>
+      <span>Мастер настройки · {step + 1}/{TOTAL_STEPS}</span>
+    </button>
+  {:else}
+    <aside bind:this={card} class={styles.wizCard}
+      style:left={position ? position.left + "px" : undefined}
+      style:bottom={position ? position.bottom + "px" : undefined}
+      style:max-height={position ? Math.min(position.maxHeight, 490) + "px" : undefined} role="region" aria-label="Интерактивный мастер настройки YaJarvis">
+      <div>
+        <div class={styles.top}>
+          <span class={styles.stepLabel}>Шаг {step + 1} из {TOTAL_STEPS} · {stepMeta[step].short}</span>
+          <div class={styles.topActions}>
             <button
               type="button"
-              class={[styles.engineCard, { [styles.selected]: active, [styles.ready]: ready }]}
-              onclick={() => pickServiceTile(v.id)}
-            >
-              <div class={styles.choiceHead}>
-                <b>{v.title}</b>
-                {#if ready}<span class={styles.badgeOk}>Готов</span>{/if}
-              </div>
-              <small>{v.subtitle}</small>
-            </button>
+              class={styles.iconBtn}
+              title="Свернуть"
+              aria-label="Свернуть мастер"
+              onclick={() => { collapsed = true; }}
+            >{@html icon("down")}</button>
+            <button
+              type="button"
+              class={styles.iconBtn}
+              title={isReopen ? "Закрыть" : "Настроить позже"}
+              aria-label={isReopen ? "Закрыть мастер" : "Настроить позже"}
+              disabled={finishing}
+              onclick={dismiss}
+            >{@html icon("x")}</button>
+          </div>
+        </div>
+        <div class={styles.dots} role="tablist" aria-label="Шаги знакомства">
+          {#each stepMeta as item, i (item.short)}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={step === i}
+              aria-label={`Шаг ${i + 1}: ${item.short}`}
+              class={[styles.dotBtn, { [styles.dotDone]: i < step, [styles.dotActive]: i === step }]}
+              onclick={() => void openStep(i)}
+            ></button>
           {/each}
         </div>
+      </div>
 
-        {#if pipeline}
-          <div class={styles.editorPanel} id="wz-station">
-            <div class={styles.editorHead}>
-              <b>{STATION.title}</b>
-              <span class="st ok"><i></i>озвучка работает без ключей</span>
+      <div class={styles.body} data-guide-body>
+        {#if needsReturn || !spotlight}
+          <button type="button" class="btn sm" onclick={() => void openStep(step)}>Показать, куда нажать</button>
+        {/if}
+        <h2 class={styles.title}>{stepMeta[step].title}</h2>
+
+        {#if step === 0}
+          <p class={styles.desc}>
+            Откройте «Настройки» в меню, чтобы перейти к параметрам колонки. Если микрофоны отключены, проверьте кнопку на корпусе и нажмите «Повторить проверку».
+          </p>
+          <div class={styles.panel}>
+            <div class={styles.kvRow}>
+              <span class={styles.kvKey}>Колонка</span>
+              <span class={styles.kvVal}>{snap?.speaker?.model || hw?.model || "Станция"} · v{snap?.version || hw?.version || "…"}</span>
             </div>
-            <p class="muted">{STATION.note}. Нужны три части: голос, распознавание речи (уже есть, без ключей) и «мозг».</p>
-
-            <div class={styles.pipeSection}>
-              <b>1. Голос <span class={styles.badgeOk}>готов</span></b>
-              <small class="muted">Нажмите на голос — колонка сразу скажет «Привет, я Джарвис.» и честно назовёт, умеет ли он эмоции.</small>
-              {#if stationVoicesError}
-                <span class={styles.probeMsg}>{stationVoicesError}</span>
-              {:else if !stationVoices.length}
-                <div class="row"><span class="spin"></span><span class="muted">Загружаю голоса…</span></div>
-              {:else}
-                <div class={styles.voiceList}>
-                  {#each stationVoices as v (v.id)}
-                    <button
-                      type="button"
-                      class={[styles.voiceItem, { [styles.selected]: stationVoice === v.id }]}
-                      aria-pressed={stationVoice === v.id}
-                      disabled={previewing === v.id}
-                      title={v.emotions?.length ? "Умеет: " + v.emotions.map((e) => e.name).join(", ") : "Этот голос не меняет эмоции"}
-                      onclick={() => pickStationVoice(v.id)}
-                    >
-                      <b>{v.name}</b>
-                      <small>{v.note || ""}</small>
-                      <small class={styles.emotionTag}>эмоции: {v.emotion_support ? "есть" : "нет"}</small>
-                      {#if previewing === v.id}<span class="spin"></span>{/if}
-                    </button>
-                  {/each}
-                </div>
-              {/if}
+            <div class={styles.kvRow}>
+              <span class={styles.kvKey}>Микрофоны</span>
+              <span class={[styles.kvVal, vqeStatus.cls]}>{vqeStatus.text}</span>
             </div>
-
-            <div class={styles.pipeSection}>
-              <b>2. «Мозг» {#if brainPick}<span class={styles.badgeOk}>готов · {brainPick.name}</span>{:else}<span class={styles.badge}>не подключён</span>{/if}</b>
-              <small class="muted">Кто думает и отвечает. Gemini — бесплатный старт по ключу; подойдут также OpenAI, Grok, ChatGPT по подписке и текстовые плагины.</small>
-              <div class={styles.optRow}>
-                {#each brainOptions as o (o.kind + o.id)}
-                  <button
-                    type="button"
-                    class={["btn sm", brainPick?.id === o.id && o.ready ? "primary" : o.ready ? "" : "ghost"]}
-                    aria-pressed={brainPick?.id === o.id && o.ready}
-                    onclick={() => chooseBrain(o)}
-                  >{o.name}{o.ready ? "" : " — подключить"}</button>
-                {/each}
-              </div>
+            <div class={styles.kvRow}>
+              <span class={styles.kvKey}>Режим</span>
+              <span class={styles.kvVal}>{bridgeStatus}</span>
             </div>
-
-            <div class={styles.pipeSection}>
-              <b>3. Распознавание речи {#if earPick}<span class={styles.badgeOk}>готово · {earPick.name}</span>{:else}<span class={styles.badge}>не подключено</span>{/if}</b>
-              <small class="muted">Превращает вашу речь в текст. По умолчанию — распознавание станции (то же, что у Алисы, без ключей); можно взять ключ ElevenLabs или OpenAI либо локальный плагин (например, Vosk).</small>
-              <div class={styles.optRow}>
-                {#each earOptions as o (o.kind + o.id)}
-                  <button
-                    type="button"
-                    class={["btn sm", earPick?.id === o.id && o.ready ? "primary" : o.ready ? "" : "ghost"]}
-                    aria-pressed={earPick?.id === o.id && o.ready}
-                    onclick={() => chooseEar(o)}
-                  >{o.name}{o.ready ? "" : " — подключить"}</button>
-                {/each}
-                {#if voskPlugin.official || voskPlugin.installed}
-                  {#if !(snapshot.stt_plugins || []).some((p) => p.id === "vosk")}
-                    <button type="button" class="btn sm ghost" disabled={installingVosk} onclick={setupVosk}>
-                      {installingVosk ? "Ставлю…" : voskPlugin.installed ? "Включить Vosk (локально)" : "Установить Vosk (локально)"}
-                    </button>
-                  {/if}
-                {/if}
-              </div>
+          </div>
+          <div class={styles.inlineActions}>
+            <button type="button" class="btn sm" disabled={hwLoading} onclick={() => void checkHardware()}>
+              {@html icon("refresh")}{hwLoading ? "Проверяю…" : "Повторить проверку"}
+            </button>
+          </div>
+        {:else if step === 1}
+          <p class={styles.desc}>
+            {vpnPlugin?.enabled ? "Вставьте ссылку или выберите конфигурацию. Сохраните её, отметьте нужные сервисы и нажмите «Проверить связь»." : "Введите VPN в поиске каталога. Откройте плагин и нажмите «Установить». Если сервисы уже работают, переходите дальше."}
+          </p>
+          <div class={styles.warnBox}>
+            {@html icon("shield")}
+            <span>Если VPN уже настроен на роутере (или вы не в РФ/РБ), включать VPN в Джарвисе не нужно — можно пропустить этот шаг.</span>
+          </div>
+          <div class={styles.panel}>
+            <div class={styles.kvRow}>
+              <span class={styles.kvKey}>Протоколы</span>
+              <span class={styles.kvVal}>WireGuard, VLESS, SOCKS5, HTTP(S)</span>
             </div>
-
-            {#if pipelineEditor}
-              <div class={styles.editorPanel}>
-                <div class={styles.editorHead}>
-                  <b>{pipelineEditor.item.name}</b>
-                  <span class={["st", pipelineEditor.status.cls]}><i></i>{pipelineEditor.status.text}</span>
-                </div>
-                <ServiceEditor service={pipelineEditor.item} state={snapshot} refresh={refreshWizard} />
-                <div class={styles.editorFoot}>
-                  <button type="button" class="btn ghost" onclick={() => { pipeEditor = ""; }}>Свернуть</button>
-                </div>
-              </div>
+            <div class={styles.kvRow}>
+              <span class={styles.kvKey}>Статус</span>
+              <span class={[styles.kvVal, vpnSummary.cls]}>{vpnSummary.text}</span>
+            </div>
+          </div>
+          <div class={styles.inlineActions}>
+            {#if vpnPlugin?.enabled}
+              <button type="button" class="btn sm" onclick={() => void navigateIfNeeded("/plugins/vpn")}>Настроить VPN</button>
+            {:else}
+              <button type="button" class="btn sm" disabled={vpnBusy} onclick={() => void installVpnPlugin()}>
+                {vpnBusy ? "Ставлю плагин…" : "Установить плагин VPN"}
+              </button>
+              <button type="button" class="btn sm ghost" onclick={() => void navigateIfNeeded("/plugins")}>Каталог плагинов</button>
             {/if}
-
-            <ul class={styles.checklist} aria-label="Что готово">
-              <li class={styles.ok}>Озвучка: голос станции · {stationVoiceInfo?.name || stationVoice}</li>
-              <li class={brainPick ? styles.ok : styles.bad}>«Мозг»: {brainPick ? brainPick.name : "не хватает — подключите Gemini, OpenAI или плагин"}</li>
-              <li class={earPick ? styles.ok : styles.bad}>Распознавание речи: {earPick ? earPick.name : "не хватает — выберите распознавание станции, ключ ElevenLabs/OpenAI или плагин Vosk"}</li>
-            </ul>
-
-            <div class={styles.editorFoot}>
-              <button type="button" class="btn ghost" onclick={() => { pipeline = false; }}>Свернуть настройки</button>
+          </div>
+        {:else if step === 2}
+          <p class={styles.desc}>
+            Нажмите «Подключить» рядом с нужным сервисом. Для ChatGPT добавьте аккаунт и подтвердите вход. Для Gemini вставьте ключ и нажмите «Сохранить».
+          </p>
+          <div class={styles.chips}>
+            {#each voiceServices as svc (svc.id)}
               <button
                 type="button"
-                class={["btn primary", styles.bigBtn]}
-                disabled={!pipelineReady || savingProfile}
-                onclick={applyPipelineAndGoVerify}
+                class={[styles.chip, styles.chipBtn, { [styles.chipOn]: svc.on }]}
+                onclick={() => void navigateIfNeeded("/connections/" + encodeURIComponent(svc.id))}
               >
-                {savingProfile ? "Сохраняю…" : "Готово — перейти к проверке →"}
+                {svc.name}{svc.on ? " ✓" : ""}
               </button>
+            {/each}
+          </div>
+          {#if netResults}
+            <div class={styles.panel}>
+              <div class={styles.netList}>
+                {#each Object.entries(netResults) as [name, res] (name)}
+                  <div class={styles.netItem}>
+                    <span>{NET_NAMES[name] || name}</span>
+                    <span class={res?.ok ? styles.kvOk : styles.kvBad}>{res?.ok ? `OK · ${res.ms} мс` : res?.error || "Ошибка"}</span>
+                  </div>
+                {/each}
+              </div>
+            </div>
+          {/if}
+          <div class={styles.inlineActions}>
+            <button type="button" class="btn sm" disabled={netBusy} onclick={() => void runNetCheck()}>
+              {netBusy ? "Проверяю…" : "Проверить связь"}
+            </button>
+            <button type="button" class="btn sm ghost" onclick={() => void navigateIfNeeded("/connections")}>Открыть «Голос и ИИ»</button>
+          </div>
+        {:else if step === 3}
+          <p class={styles.desc}>Нажмите «Проверить» под списком сервисов. Дождитесь ответа. Если видите ошибку, вернитесь к подключению и проверьте ключ и маршрут VPN.</p>
+        {:else if step === 4}
+          <p class={styles.desc}>
+            Включите «Быстрый отклик». Ниже выберите голос или системный звук. Назовите ассистента по имени и дождитесь отклика.
+          </p>
+          <div class={styles.panel}>
+            <div class={styles.kvRow}>
+              <span class={styles.kvKey}>Слово активации</span>
+              <span class={styles.kvVal}>{snap?.settings?.wake_word || "Джарвис"}</span>
+            </div>
+            <div class={styles.kvRow}>
+              <span class={styles.kvKey}>Город / пояс</span>
+              <span class={styles.kvVal}>{snap?.settings?.city || "Не задан"} · {snap?.settings?.timezone || "UTC"}</span>
             </div>
           </div>
-        {:else if selectedServiceEditor}
-          {@const currentMeta = VOICES.find((v) => v.id === selectedVoice)}
-          <div class={styles.editorPanel}>
-            <div class={styles.editorHead}>
-              <b>{currentMeta?.title || selectedServiceEditor.item.name}</b>
-              <span class={["st", selectedServiceEditor.status.cls]}><i></i>{selectedServiceEditor.status.text}</span>
-            </div>
-            <ServiceEditor
-              service={selectedServiceEditor.item}
-              state={snapshot}
-              refresh={refreshWizard}
-            />
-            <div class={styles.editorFoot}>
-              <button type="button" class="btn ghost" onclick={() => { selectedVoice = ""; }}>
-                Свернуть настройки
-              </button>
-              {#if selectedServiceEditor.item.on}
+          <div class={styles.inlineActions}>
+            <button type="button" class="btn sm" onclick={() => void navigateIfNeeded("/speaker#wake")}>Микрофоны</button>
+            <button type="button" class="btn sm" onclick={() => void navigateIfNeeded("/speaker#system")}>Город и язык</button>
+            <button type="button" class="btn sm" onclick={() => void navigateIfNeeded("/speaker#alice")}>Режим Алисы</button>
+          </div>
+        {:else if step === 5}
+          <p class={styles.desc}>Введите название города и нажмите вне поля. Дождитесь подтверждения сохранения. Город нужен для местных прогнозов.</p>
+        {:else if step === 6}
+          <p class={styles.desc}>Откройте список и выберите свой часовой пояс. Проверьте время на колонке, чтобы будильники срабатывали вовремя.</p>
+        {:else if step === 7}
+          <p class={styles.desc}>
+            Введите название плагина, например «Погода». Откройте карточку, проверьте разрешения и нажмите «Установить». Настройки появятся в разделе «Плагины».
+          </p>
+          <div class={styles.chips}>
+            {#each OPTIONAL_EXTENSIONS as ext (ext.id)}
+              {@const inst = (void rev, plInstalled(ext.id))}
+              {#if inst}
                 <button
                   type="button"
-                  class={["btn primary", styles.bigBtn]}
-                  disabled={savingProfile}
-                  onclick={() => applyProfileAndGoVerify(selectedVoice)}
-                >
-                  {savingProfile ? "Сохраняю…" : "Готово — перейти к проверке →"}
-                </button>
-              {/if}
-            </div>
-          </div>
-        {/if}
-
-        {#if step2Unlocked}
-          <div class={styles.bannerOk}>
-            {@html icon("done")}
-            <div>
-              <b>{pipeline
-                ? `Цепочка собрана: голос станции · ${brainPick?.name} · ${earPick?.name}`
-                : `Подключено: ${configuredVoiceIds.map((id) => NET_NAMES[id] || id).join(", ")}`}</b>
-              <small>Нажмите «Далее к проверке», чтобы колонка сама убедилась, что ключ и регион работают.</small>
-            </div>
-          </div>
-        {/if}
-
-      {:else if step === 3}
-        <h1>Шаг 3 из 3 · Финальная проверка связи</h1>
-        <p>Колонка прямо сейчас выполнит настоящий запрос к выбранному ИИ и проверит и сам ключ, и ваш регион/VPN.</p>
-
-        <div class={styles.panel}>
-          <div class={styles.panelHead}>
-            <b>Что проверяем: {checkIds.length ? checkIds.map((id) => NET_NAMES[id] || id).join(", ") : "локальные части цепочки"}</b>
-            <span class="muted">
-              {vpnMode === "need" && snapshot.vless?.set
-                ? `через VPN (${snapshot.vless.name || snapshot.vless.host})`
-                : "напрямую (без VPN)"}
-            </span>
-          </div>
-
-          {#if pipeline}
-            <p class="muted">Голос и распознавание станции по сети не проверяются: голос уже прозвучал при выборе на прошлом шаге. Проверяем «мозг» (и распознавание, если выбрано по ключу).</p>
-          {/if}
-          {#if !(pipeline && checkIds.length === 0)}
-            <button
-              type="button"
-              class={["btn", step3Unlocked ? "" : "primary", styles.bigBtn, styles.bigBtnWide]}
-              disabled={Boolean(netCheck?.pending)}
-              onclick={runVoiceTest}
-            >
-              {#if netCheck?.pending}
-                <span class="spin"></span>Проверяю подключение к ИИ…
+                  class={[styles.chip, styles.chipBtn, styles.chipOn]}
+                  onclick={() => void navigateIfNeeded("/plugins/" + encodeURIComponent(ext.id))}
+                >{ext.label} ✓</button>
               {:else}
-                {@html icon("bolt")} {netCheck ? "Проверить ещё раз" : "Проверить подключение и голос"}
+                <span class={styles.chip}>{ext.label}</span>
               {/if}
+            {/each}
+          </div>
+          <div class={styles.inlineActions}>
+            <button type="button" class="btn sm" onclick={() => void navigateIfNeeded("/plugins")}>Открыть каталог</button>
+            <button type="button" class="btn sm ghost" onclick={() => void navigateIfNeeded("/player")}>Открыть плеер</button>
+          </div>
+        {:else}
+          <p class={styles.desc}>
+            Введите «Который час?» и нажмите стрелку отправки. Для голосовой проверки нажмите микрофон при пустом поле. Повторить знакомство можно в «Обслуживание → Обновления».
+          </p>
+          <div class={styles.panel}>
+            <div class={styles.kvRow}>
+              <span class={styles.kvKey}>Голос и ИИ</span>
+              <span class={[styles.kvVal, connectedVoices.length ? styles.kvOk : styles.kvWarn]}>
+                {connectedVoices.length ? connectedVoices.map((v) => v.name).join(", ") : "Пока не подключено"}
+              </span>
+            </div>
+            <div class={styles.kvRow}>
+              <span class={styles.kvKey}>VPN</span>
+              <span class={[styles.kvVal, vpnSummary.cls]}>{vpnSummary.text}</span>
+            </div>
+            <div class={styles.kvRow}>
+              <span class={styles.kvKey}>Плагины</span>
+              <span class={styles.kvVal}>Включено: {enabledPluginCount}</span>
+            </div>
+          </div>
+        {/if}
+      </div>
+
+      <div class={styles.foot}>
+        <button type="button" class="btn sm ghost" disabled={finishing} onclick={dismiss}>
+          {isReopen ? "Закрыть" : "Позже"}
+        </button>
+        <div class={styles.footNav}>
+          {#if step > 0}
+            <button type="button" class="btn sm" onclick={() => void openStep(step - 1)}>Назад</button>
+          {/if}
+          {#if step < TOTAL_STEPS - 1}
+            <button type="button" class="btn sm primary" onclick={() => void openStep(step + 1)}>Дальше</button>
+          {:else}
+            <button type="button" class="btn sm primary" disabled={finishing} onclick={() => void finishTour(false)}>
+              {finishing ? "Сохраняю…" : "Завершить"}
             </button>
           {/if}
-
-          {#if verifiedVoiceEntries.length > 0}
-            <div class={styles.probeList}>
-              {#each verifiedVoiceEntries as [id, res] (id)}
-                {@const ok = Boolean(res?.ok)}
-                {@const errText = res?.error || "нет ответа"}
-                <div class={[styles.probeRow, ok ? styles.ok : styles.bad]}>
-                  <div class={styles.probeTop}>
-                    <b>{NET_NAMES[id] || id}</b>
-                    <span class={["st", ok ? "ok" : "bad"]}>
-                      <i></i>{ok ? `работает · ${res.ms} мс` : "ошибка"}
-                    </span>
-                  </div>
-                  {#if !ok}
-                    <span class={styles.probeMsg}>{errText}</span>
-                    <div class="row">
-                      {#if isRegionOrProxyError(errText)}
-                        <button type="button" class="btn sm primary" onclick={jumpToFixVpn}>
-                          Починить VPN (шаг 1) →
-                        </button>
-                      {/if}
-                      <button type="button" class="btn sm" onclick={() => jumpToFixVoice(id)}>
-                        Изменить ключ / вход →
-                      </button>
-                    </div>
-                  {/if}
-                </div>
-              {/each}
-            </div>
-          {/if}
-
-          {#if step3Unlocked}
-            <div class={styles.bannerOk}>
-              {@html icon("done")}
-              <div>
-                <b>Проверка успешно пройдена!</b>
-                <small>Ключ принят и регион подходит — кнопка «Далее» внизу открыта.</small>
-              </div>
-            </div>
-          {/if}
         </div>
-
-      {:else}
-        <h1>Всё готово! Джарвис настроен и проверен</h1>
-        <p>Колонка подключена, прошла проверку и готова к разговору.</p>
-
-        <div class={styles.summaryGrid}>
-          <div class={styles.summaryItem}>
-            <small>Сеть</small>
-            <b>{vpnMode === "need" && snapshot.vless?.set ? `VPN · ${snapshot.vless.name || snapshot.vless.host}` : "Напрямую (без VPN)"}</b>
-          </div>
-          <div class={styles.summaryItem}>
-            <small>Главный ассистент</small>
-            <b>{pipeline
-              ? `Свой пайплайн · голос станции (${stationVoiceInfo?.name || stationVoice}) · ${brainPick?.name || "—"} · ${earPick?.name || "—"}`
-              : activeVoiceEntry?.title || configuredVoiceIds.map((id) => NET_NAMES[id] || id).join(", ")}</b>
-          </div>
-        </div>
-
-        <div class={styles.panel}>
-          <div class={styles.panelHead}>
-            <b>По желанию — музыка и умный дом</b>
-            <span class="muted">Необязательно, можно подключить позже</span>
-          </div>
-
-          {#if optionalEditor}
-            <div class={styles.editorPanel}>
-              <div class={styles.editorHead}>
-                <b>{optionalEditor.item.name}</b>
-                <span class={["st", optionalEditor.status.cls]}><i></i>{optionalEditor.status.text}</span>
-              </div>
-              <ServiceEditor service={optionalEditor.item} state={snapshot} refresh={refreshWizard} />
-              <div class={styles.editorFoot}>
-                <button type="button" class="btn primary" onclick={() => { optionalServiceId = ""; }}>
-                  ← Готово, вернуться к завершению
-                </button>
-              </div>
-            </div>
-          {:else}
-            <div class={styles.optGrid}>
-              {#each OPTIONAL_EXTRAS as opt (opt.id)}
-                {@const svc = getService(opt.id)}
-                {@const installed = plInstalled(opt.plugin)}
-                {@const ready = Boolean(svc?.item?.on)}
-                <div class={[styles.optCard, { [styles.on]: ready }]}>
-                  <div>
-                    <div class={styles.choiceHead}>
-                      <b>{opt.title}</b>
-                      {#if ready}<span class={styles.badgeOk}>Подключено</span>{/if}
-                    </div>
-                    <p>{opt.desc}</p>
-                  </div>
-                  <button
-                    type="button"
-                    class={["btn sm", ready ? "ghost" : ""]}
-                    disabled={installingOpt === opt.id}
-                    onclick={() => handleOptionalAction(opt)}
-                  >
-                    {#if installingOpt === opt.id}
-                      Ставлю…
-                    {:else if !installed}
-                      Установить
-                    {:else if !installed.enabled}
-                      Включить
-                    {:else}
-                      {ready ? "Изменить" : "Подключить"}
-                    {/if}
-                  </button>
-                </div>
-              {/each}
-            </div>
-          {/if}
-        </div>
-      {/if}
-    </div>
-
-    {#if step === 1 && !step1Unlocked}
-      <div class={styles.gateHint}>
-        {#if vpnMode === ""}
-          Выберите один из вариантов выше: нужен ли колонке VPN.
-        {:else if vpnMode === "need"}
-          {#if pluginsLoading && !vpnPluginInstalled}
-            Проверяю состояние модуля VPN…
-          {:else if !vpnPluginActive}
-            Установите или включите модуль VPN, чтобы настроить сервер.
-          {:else if !snapshot.vless?.set}
-            Добавьте подписку и нажмите «Выбрать» у сервера (или вставьте ссылку), затем проверьте VPN.
-          {:else if vpnCheck?.pending}
-            Дождитесь окончания проверки VPN…
-          {:else if vpnCheck && !vpnCheck.ok}
-            Текущий сервер не отвечает — выберите другой сервер и повторите «Проверить VPN».
-          {:else}
-            Нажмите кнопку «Проверить VPN» выше — только после зелёного ответа откроется «Далее».
-          {/if}
-        {:else}
-          Отметьте подтверждение выше, чтобы продолжить без VPN.
-        {/if}
       </div>
-    {:else if step === 2 && !step2Unlocked}
-      <div class={styles.gateHint}>
-        {#if pipeline}
-          Станция озвучивает и слушает без ключей, но думать ей нечем. Не хватает: {[!brainPick && "«мозга»", !earPick && "распознавания речи"].filter(Boolean).join(" и ")} — подключите выше.
-        {:else}
-          Выберите одного ассистента выше и вставьте рабочий ключ или войдите в аккаунт.
-        {/if}
-      </div>
-    {:else if step === 3 && !step3Unlocked}
-      <div class={styles.gateHint}>
-        {#if netCheck?.pending}
-          Проверяю связь с ИИ…
-        {:else if netCheck && !netCheck.pending}
-          Исправьте ошибку выше (почините VPN или ключ) и снова нажмите «Проверить».
-        {:else}
-          Нажмите большую кнопку «Проверить подключение и голос» — без успешной проверки «Далее» закрыто.
-        {/if}
-      </div>
-    {/if}
-
-    <div class={["wz-foot", styles.footBar]}>
-      {#if step === 0}
-        <button
-          type="button"
-          class={["btn primary", styles.bigBtn, styles.bigBtnWide]}
-          onclick={() => { step = 1; }}
-        >
-          Начать настройку →
-        </button>
-      {:else if step === 1}
-        <button type="button" class="btn ghost" onclick={() => { step = 0; }}>← Назад</button>
-        <span class="spacer"></span>
-        <button
-          type="button"
-          class={["btn primary", styles.bigBtn]}
-          disabled={!step1Unlocked}
-          onclick={() => { step = 2; }}
-        >
-          Далее: выбор голоса →
-        </button>
-      {:else if step === 2}
-        <button type="button" class="btn ghost" onclick={() => { step = 1; }}>← Назад</button>
-        <span class="spacer"></span>
-        <button
-          type="button"
-          class={["btn primary", styles.bigBtn]}
-          disabled={!step2Unlocked || savingProfile}
-          onclick={() => applyProfileAndGoVerify()}
-        >
-          {savingProfile ? "Сохраняю…" : "Далее: к проверке →"}
-        </button>
-      {:else if step === 3}
-        <button type="button" class="btn ghost" onclick={() => { step = 2; }}>← Назад</button>
-        <span class="spacer"></span>
-        <button
-          type="button"
-          class={["btn primary", styles.bigBtn]}
-          disabled={!step3Unlocked}
-          onclick={() => { step = 4; }}
-        >
-          Далее: завершение →
-        </button>
-      {:else}
-        <button type="button" class="btn ghost" onclick={() => { step = 3; }}>← Назад</button>
-        <span class="spacer"></span>
-        <button
-          type="button"
-          class={["btn primary", styles.bigBtn]}
-          disabled={finishing}
-          onclick={() => finishWizard()}
-        >
-          {finishing ? "Завершаю…" : "Готово — открыть панель"}
-        </button>
-      {/if}
-    </div>
-  </div>
+    </aside>
+  {/if}
 </div>

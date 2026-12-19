@@ -91,6 +91,7 @@ pub struct ChatGptSession {
     provider: Mutex<Option<Runtime>>,
     started: Mutex<Option<Receiver<Result<(), String>>>>,
     cancelled: AtomicBool,
+    interrupted: AtomicBool,
     wake: tokio::sync::Notify,
     done: (Mutex<bool>, Condvar),
     created:Instant,
@@ -102,7 +103,14 @@ pub struct ChatGptSession {
     last_failure: Mutex<Option<crate::voice_error::VoiceFailure>>,
 }
 
+pub fn valid_dot_id(id: &str) -> bool {
+    let segment = |s: &str| (1..=128).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    id.split_once('~').map_or_else(|| segment(id), |(account, dot)| segment(account) && segment(dot))
+}
+
 pub struct Open {
+    pub dot_id: String,
     pub host: Arc<Host>,
     pub voice: String,
     pub thread: Value,
@@ -113,13 +121,22 @@ pub struct Open {
     pub proxy: Option<Arc<crate::vpn::Proxy>>,
 }
 
+// Single deadline for voice.open (gathering, signaling, ICE/DTLS and any retry).
+// The caller must receive the provider's classified failure before its own cutoff.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(42);
+pub const READY_TIMEOUT: Duration = Duration::from_secs(OPEN_TIMEOUT.as_secs() + 3);
+
 impl ChatGptSession {
     pub fn open(rt: &tokio::runtime::Handle, o: Open) -> Arc<ChatGptSession> {
         let (tx, rx) = sync_channel(400);
         let (stx, srx) = sync_channel(1);
         let s = Arc::new(ChatGptSession {
             id: new_id(),
-            dialog: Dialog::new(o.journal.clone(), "GPT-Live (subscription)", LIVE_MODEL),
+            dialog: if o.dot_id.is_empty() {
+                Dialog::new(o.journal.clone(), "GPT-Live (subscription)", LIVE_MODEL)
+            } else {
+                Dialog::new(o.journal.clone(), "ChatGPT Dot", "ChatGPT Dot")
+            },
             journal: o.journal,
             memory: o.memory,
             rt: rt.clone(),
@@ -131,6 +148,7 @@ impl ChatGptSession {
             provider: Mutex::default(),
             started: Mutex::new(Some(srx)),
             cancelled: AtomicBool::new(false),
+            interrupted: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
             done: (Mutex::new(false), Condvar::new()),
             created:Instant::now(),first_audio:AtomicBool::new(false),turn:Mutex::default(),last_input:Mutex::default(),
@@ -138,7 +156,7 @@ impl ChatGptSession {
             last_failure: Mutex::new(None),
         });
         let me = s.clone();
-        rt.spawn(async move { me.run(o.host, o.voice, o.thread, o.instructions, stx).await });
+        rt.spawn(async move { me.run(o.host, o.voice, o.thread, o.dot_id, o.instructions, stx).await });
         s
     }
 
@@ -147,7 +165,7 @@ impl ChatGptSession {
         self.wake.notify_one();
     }
 
-    async fn run(self: Arc<Self>, host: Arc<Host>, voice: String, thread: Value, instructions: String, started: SyncSender<Result<(), String>>) {
+    async fn run(self: Arc<Self>, host: Arc<Host>, voice: String, thread: Value, dot_id: String, instructions: String, started: SyncSender<Result<(), String>>) {
         let n = match host.provider("chatgpt") {
             Ok(n) => n,
             Err(e) => {
@@ -160,8 +178,14 @@ impl ChatGptSession {
         SESSIONS.lock().unwrap().insert(self.id.clone(), Arc::downgrade(&self));
         let t0 = Instant::now();
         let open = async {
-            let left = Duration::from_secs(42).saturating_sub(t0.elapsed()).max(Duration::from_secs(1));
-            let response = n.request("voice.open", json!({"id": self.id, "profile": {"voice": voice, "thread": thread}, "instructions": instructions}), left).await?;
+            let left = OPEN_TIMEOUT.saturating_sub(t0.elapsed()).max(Duration::from_secs(1));
+            let response = if dot_id.is_empty() {
+                n.request("voice.open", json!({"id": self.id, "profile": {"voice": voice, "thread": thread}, "instructions": instructions}), left).await?
+            } else {
+                // Older plugins must reject the new method instead of calling GPT-Live.
+                if !valid_dot_id(&dot_id) { return Err("Неверный ID Dot".into()); }
+                n.request("voice.dot.open", json!({"id": self.id, "profile": {"dot_id": dot_id}}), left).await?
+            };
             if let Some(model) = response["requested_model"].as_str() {
                 log::info!("ChatGPT: запрошена модель {model} (фактическую подтверждает событие сессии)");
             }
@@ -202,6 +226,7 @@ impl ChatGptSession {
                 if pcm.is_empty() {
                     break;
                 }
+                self.dialog.sent_audio(&pcm);
                 let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
                 if n.notify("voice.feed", json!({"id": self.id, "pcm": B64.encode(bytes)})).await.is_err() {
                     self.cancel();
@@ -222,6 +247,7 @@ impl ChatGptSession {
             if pcm.is_empty() {
                 continue;
             }
+            self.dialog.sent_audio(&pcm);
             let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
             if n.notify("voice.feed", json!({"id": self.id, "pcm": B64.encode(bytes)})).await.is_err() {
                 break;
@@ -248,8 +274,8 @@ impl ChatGptSession {
 
     /// Разговор до этого — для задачи бэкенду (без общей памяти: последние полчаса журнала).
     fn with_history(&self, task: &str) -> String {
-        if let Some(m) = self.memory.as_ref().filter(|m| m.enabled()) {
-            // общий чат: весь недавний разговор, а не только последние полчаса
+        if let Some(m) = self.memory.as_ref() {
+            if !m.enabled() { return task.into(); }
             let mem = m.transcript(4000);
             if mem.is_empty() {
                 return task.into();
@@ -280,8 +306,8 @@ impl ChatGptSession {
 }
 
 impl Session for ChatGptSession {
-    fn voice_barge_in(&self) -> bool {
-        false
+    fn interrupted(&self) -> bool {
+        self.interrupted.swap(false, Ordering::AcqRel)
     }
     fn feed(&self, pcm: &[i16]) {
         if !self.first_audio.load(Ordering::Relaxed)
@@ -347,7 +373,12 @@ pub fn module_voice_event(p: Value) {
     }
     let text = value.as_str().unwrap_or("");
     match kind {
-        "speech_started" => s.dialog.heard_input(Instant::now()),
+        "speech_started" => {
+            s.dialog.confirmed_speech(Instant::now());
+            if s.first_audio.load(Ordering::Acquire) {
+                s.interrupted.store(true, Ordering::Release);
+            }
+        }
         "user" if p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true) => {
             *s.turn.lock().unwrap() = TurnTiming { user_at: Some(Instant::now()), ..Default::default() };
             s.dialog.on_user_final(text)
@@ -444,6 +475,9 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     let brain = s.brain.clone().ok_or("brain unavailable")?;
     let raw_task = task.to_string();
     let user_text = s.dialog.utterance().1;
+    if crate::multiroom::house::matches(&user_text) || (user_text.trim().is_empty() && crate::multiroom::house::matches(task)) {
+        return Ok(Value::String("Команда для домашней колонки уже обрабатывается локально. Не вызывай сервисы и не подтверждай отправку.".into()));
+    }
     let full_task = s.with_history(task);
     let session = s.clone();
     drop(s);
@@ -482,7 +516,7 @@ pub async fn warm_loop(host: Arc<Host>, store: crate::settings::Store) {
     tokio::time::sleep(Duration::from_secs(5)).await; // плагины ещё запускаются
     loop {
         if !store.is_night()
-            && store.with(|s| s.active_profile_ref().is_some_and(|p| p.engine == "chatgpt") && signed_in(&s.chatgpt))
+            && store.with(|s| s.profiles.iter().any(|p| p.engine == "chatgpt") && signed_in(&s.chatgpt))
             && let Ok(n) = host.provider("chatgpt")
         {
             let _ = n.request("voice.warm", Value::Null, Duration::from_secs(5)).await;
@@ -495,7 +529,7 @@ pub async fn warm_loop(host: Arc<Host>, store: crate::settings::Store) {
 pub fn effort(model: &str, effort: &str) -> String {
     let e = effort.trim().to_lowercase();
     let allowed: &[&str] = match model.trim().to_lowercase().as_str() {
-        "gpt-6.2-sol" | "gpt-6.2-astra" => &["low", "medium", "high", "xhigh", "max"],
+        "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-6.2-astra" => &["low", "medium", "high", "xhigh", "max"],
         "gpt-6.1-sol" | "gpt-6-astra" => &["low", "medium", "high"],
         _ => &["none", "low", "medium", "high"],
     };
@@ -647,6 +681,8 @@ mod tests {
     }
     #[test]
     fn efforts_and_ids() {
+        assert_eq!(super::effort("gpt-6.3-astra", "max"), "max");
+        assert_eq!(super::effort("gpt-6.3-astra", "none"), "low");
         assert_eq!(super::effort("gpt-6.1-sol", "none"), "low");
         assert_eq!(super::effort("gpt-6-luna", " High "), "high");
         let id = super::new_id();
@@ -654,6 +690,12 @@ mod tests {
         assert_eq!(super::voice("Ember").as_deref(), Some("ember"));
         assert_eq!(super::voice(" AUBE ").as_deref(), Some("aube"));
         assert_eq!(super::voice("").as_deref(), Some("cove"));
+        let old: super::Profile = serde_json::from_str(r#"{"engine":"chatgpt"}"#).unwrap();
+        assert!(old.chatgpt_dot_id.is_empty());
+        for id in ["work_1", "account~work-2"] { assert!(super::valid_dot_id(id)); }
+        for id in ["", "a~", "a/b", "a~b~c", "a?b", "https://example.org"] {
+            assert!(!super::valid_dot_id(id));
+        }
         assert_eq!(super::voice("porto"), None);
         assert_eq!(super::voice("selva"), None);
     }
@@ -678,6 +720,7 @@ mod tests {
             let s = super::ChatGptSession::open(
                 &tokio::runtime::Handle::current(),
                 super::Open {
+                    dot_id: String::new(),
                     host,
                     voice: "cove".into(),
                     thread: serde_json::Value::Null,

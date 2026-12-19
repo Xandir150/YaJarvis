@@ -79,9 +79,9 @@ export function connDefs() {
       on: Boolean(ym.configured), need: !ym.configured,
       state: ym.configured ? (ym.status || "вход сохранён") : "войдите в Яндекс" },
     { id: "vpn", group: "system", plugin: "vpn", icon: "shield", name: "VPN для Джарвиса",
-      about: "Через VPN идёт только сам Джарвис, Алиса — всегда напрямую. Что именно пускать через VPN — галочки ниже",
-      on: Boolean(vpn.set) && !vpn.error && vpn.tcp_tunnel_health?.status === "traffic_ok", bad: Boolean(vpn.error) || ["setup_failed", "setup_timeout"].includes(vpn.tcp_tunnel_health?.status), need: !vpn.set,
-      state: vpn.set ? (vpn.error ? "ошибка" : ["setup_failed", "setup_timeout"].includes(vpn.tcp_tunnel_health?.status) ? "последнее TCP-подключение не удалось" : vpn.tcp_tunnel_health?.status === "traffic_ok" ? vpn.name || vpn.host : "настроен, связь не подтверждена") : (S.vpn_subscriptions?.length ? `подписок: ${S.vpn_subscriptions.length}` : "не задан") },
+      about: "Выберите способ подключения и сервисы Джарвиса. Алиса подключается напрямую.",
+      on: Boolean(vpn.set) && !vpn.error && (vpn.handshake === true || vpn.tcp_tunnel_health?.status === "traffic_ok"), bad: Boolean(vpn.error) || ["setup_failed", "setup_timeout"].includes(vpn.tcp_tunnel_health?.status), need: !vpn.set,
+      state: vpn.set ? (vpn.error ? "ошибка" : ["setup_failed", "setup_timeout"].includes(vpn.tcp_tunnel_health?.status) ? "последнее TCP-подключение не удалось" : vpn.handshake || vpn.tcp_tunnel_health?.status === "traffic_ok" ? vpn.name || vpn.host : "настроен, связь не подтверждена") : (S.vpn_subscriptions?.length ? `подписок: ${S.vpn_subscriptions.length}` : "не задан") },
   ];
 }
 
@@ -102,10 +102,18 @@ function connItems() {
   return [...svc, ...pls];
 }
 
-export function bindConnections(modal, render, renderDialog, setPhase, openKey) {
+export function bindConnections(modal, render, renderDialog, setPhase, openKey, options = {}) {
   const controller = new AbortController();
   const { signal } = controller;
-  const view = { modal, render, renderDialog, setPhase, phase: "hidden" };
+  const view = {
+    modal,
+    render,
+    renderDialog,
+    setPhase,
+    phase: "hidden",
+    warningOnly: Boolean(options.warningOnly),
+    onUploaded: options.onUploaded,
+  };
   connectionView = view;
   CONN.open = "";
 
@@ -212,6 +220,15 @@ function connBody(key, items = connItems()) {
   return true;
 }
 
+// Страница плагина: то же содержимое, что в окне, но прямо на странице — без окна.
+export function connShowInline(id) {
+  const items = connItems();
+  const item = items.find((entry) => entry.kind === "pl" && entry.x?.inst?.id === id);
+  if (!item || !connBody(item.key, items)) return false;
+  CONN.open = item.key;
+  return true;
+}
+
 export function getService(id) {
   const item = connDefs().find((service) => service.id === id);
   if (!item) return null;
@@ -226,7 +243,7 @@ function modalShow(view) {
 // connOpen открывает окно по ключу «svc:youtube» / «pl:weather» или id сервиса из /connections/youtube.
 export function connOpen(key) {
   const view = connectionView;
-  if (!view || !key || view.finishWarning) return false;
+  if (!view || !key || view.finishWarning || view.warningOnly) return false;
   if (key === "plugins" || key === "services") {
     selectConnectionTab(key === "plugins" ? "pl" : "svc");
     return true;
@@ -284,8 +301,10 @@ function connClose() {
   CONN.open = "";
   if (!view || view.phase !== "in") return;
   clearTimeout(view.focus);
+  clearTimeout(view.hide);
   view.setPhase(view.phase = "out");
   view.hide = setTimeout(() => {
+    if (connectionView !== view || view.phase !== "out") return;
     view.setPhase(view.phase = "hidden");
     view.renderDialog(null);
   }, 260);
@@ -385,7 +404,10 @@ export async function uploadConnectionPlugin(file) {
   if (!view || !(await connWarn(view, file.name)) || connectionView !== view) return;
   await plUpload(file, async (plugin) => {
     await refreshConnectionState(view);
-    if (connectionView === view && plugin?.id) connOpen(plKey({ ...plugin, repo: plugin.source }));
+    if (connectionView === view && plugin?.id) {
+      if (view.onUploaded) void view.onUploaded(plugin);
+      else if (!view.warningOnly) connOpen(plKey({ ...plugin, repo: plugin.source }));
+    }
   });
 }
 
@@ -406,16 +428,18 @@ export async function serviceAction(t, root, redraw) {
     }
   }
 
-  if (t.matches("input[data-vpn]")) {
-    const svc = t.dataset.vpn, on = t.checked;
+  if (t.matches("[data-vpn]")) {
+    const svc = t.dataset.vpn;
+    const isCheck = t.type === "checkbox";
+    const on = isCheck ? t.checked : t.value === "true";
     try { await api("PUT", "/api/settings", { vpn: { [svc]: on } }); delete CONN.net[svc]; await redraw(); toast(`${VPN_NAMES.find(([id]) => id === svc)?.[1] || svc}: ${on ? "через VPN" : "напрямую"}`); }
-    catch (err) { t.checked = !on; toast(err.message, true); }
+    catch (err) { if (isCheck) t.checked = !on; else t.value = String(!on); toast(err.message, true); }
     return;
   }
   if (t.id === "cg-auto") {
-    const enabled = t.checked;
+    const enabled = t.value === "true";
     try { await api("POST", "/api/chatgpt/accounts", {action:"auto", enabled}); await redraw(); }
-    catch(error) { t.checked = !enabled; toast(error.message, true); }
+    catch(error) { t.value = String(!enabled); toast(error.message, true); }
     return;
   }
   const cg = t.closest("[data-cg-select], [data-cg-remove]");

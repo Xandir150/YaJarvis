@@ -504,16 +504,20 @@ impl Setup {
         if known.id != "unknown" {
             sp.model = known.name.into();
         }
-        let profile = device
-            .shell("cat /system/vendor/quasar/launch.json 2>/dev/null")
+        let launch_info = device
+            .shell(
+                "if [ -f /data/opt/jarvisd/no-alice ] && grep -q ' /system/vendor/quasar/launch.json ' /proc/mounts 2>/dev/null; then echo 1; else echo 0; fi; cat /system/vendor/quasar/launch.json 2>/dev/null",
+            )
             .await
             .unwrap_or_default();
+        let (no_alice_flag, profile) = launch_info.split_once('\n').unwrap_or(("0", &launch_info));
+        let no_alice_mounted = no_alice_flag.trim() == "1";
         if !root {
             sp.problems
                 .push(format!("На выбранной колонке нужны {}", device.transport.access_requirement()));
         }
         sp.problems
-            .extend(detect_compat_problems(platform, field(1), arch, userland, field(6), &profile));
+            .extend(detect_compat_problems_with(platform, field(1), arch, userland, field(6), profile, no_alice_mounted));
         if field(12) != "aplay" && !sp.external_pcm {
             sp.problems.push("На колонке не найден проигрыватель aplay".into());
         }
@@ -1650,7 +1654,11 @@ async fn probe_panel_port(
 }
 
 async fn voice_daemon_vqe_state(device: &Device) -> String {
-    let script = r#"for p in /proc/[0-9]*; do
+    let script = r#"if [ -f /data/opt/jarvisd/no-alice ] && grep -q ' /system/vendor/quasar/launch.json ' /proc/mounts 2>/dev/null && ! pidof maind >/dev/null 2>&1; then
+    echo no-alice
+    exit 0
+fi
+for p in /proc/[0-9]*; do
     [ -r "$p/cmdline" ] || continue
     if tr '\0' '\n' <"$p/cmdline" 2>/dev/null | awk -F/ '
         NR == 1 { maind = ($NF == "maind"); next }
@@ -1677,6 +1685,10 @@ fn reboot_reason_for_mic(
     vqe_state: &str,
     mic_online: Option<bool>,
 ) -> Option<&'static str> {
+    if vqe_state == "no-alice" {
+        return (mic_online == Some(false))
+            .then_some("Звук с микрофона в режиме без Алисы пока не поступает — перезагрузите колонку.");
+    }
     if platform.voice_restart {
         // Алиса сама поднимет голосовой процесс; перезагрузка нужна, только если он не подхватил хук.
         return voice_hook_pending(vqe_state, mic_online).then_some(
@@ -1731,6 +1743,18 @@ fn detect_compat_problems(
     sys_check: &str,
     profile: &str,
 ) -> Vec<String> {
+    detect_compat_problems_with(platform, arch_raw, arch, userland, sys_check, profile, false)
+}
+
+fn detect_compat_problems_with(
+    platform: &Platform,
+    arch_raw: &str,
+    arch: &str,
+    userland: &str,
+    sys_check: &str,
+    profile: &str,
+    no_alice_mounted: bool,
+) -> Vec<String> {
     let mut problems = Vec::new();
     if arch.is_empty() {
         if arch_raw.is_empty() {
@@ -1761,6 +1785,9 @@ fn detect_compat_problems(
     }
     match serde_json::from_str::<Value>(profile) {
         Err(_) => problems.push("Не удалось прочитать профиль запуска Алисы /system/vendor/quasar/launch.json".into()),
+        Ok(profile)
+            if no_alice_mounted
+                && profile.as_object().is_some_and(|obj| obj.is_empty()) => {}
         Ok(profile) if !profile.is_object() || !jarvis_station::quasar::has_voice_task(&profile) => {
             problems.push("В /system/vendor/quasar/launch.json не найден поддерживаемый голосовой процесс maind".into());
         }
@@ -1775,6 +1802,15 @@ mod mic_and_script_tests {
 
     const PLATFORMD_PROFILE: &str =
         r#"{"tasks":[{"path":"/system/vendor/quasar/maind","arg":["--platformd"]}]}"#;
+
+    #[test]
+    fn no_alice_empty_launch_passes_preflight_and_skips_reboot_warning() {
+        assert!(detect_compat_problems_with(&LINUX, "aarch64", "arm64", "arm64", "ready", "{}", true).is_empty());
+        assert_eq!(detect_compat_problems_with(&LINUX, "aarch64", "arm64", "arm64", "ready", "{}", false).len(), 1);
+        assert!(reboot_reason_for_mic(&LINUX, true, "no-alice", Some(true)).is_none());
+        assert!(reboot_reason_for_mic(&LINUX, false, "no-alice", None).is_none());
+        assert!(reboot_reason_for_mic(&LINUX, false, "no-alice", Some(false)).is_some());
+    }
 
     #[test]
     fn midi_factory_profile_passes_preflight() {

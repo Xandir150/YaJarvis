@@ -1,5 +1,7 @@
 <script>
+  import SettingSelect from "#components/SettingSelect.svelte";
   import CardActions from "./CardActions.svelte";
+  import PluginCollection from "./PluginCollection.svelte";
   import { untrack } from "svelte";
   import {
     installConnectionPlugin, openRelatedService, removeConnectionPlugin, saveConnectionPlugin,
@@ -8,7 +10,7 @@
   import { icon } from "#helpers/core.js";
   import { PL_KIND, plCatItem, plHasUpdate, plSize } from "#state/plugins.js";
 
-  let { plugin, services, training } = $props();
+  let { plugin, services, training, inline = false } = $props();
   let installed = $derived(plugin.inst);
   let item = $derived(installed || plugin);
   let guidedYandex = $derived(installed?.id === "yandex-music" && services.some((service) => service.id === "yandex-music"));
@@ -19,6 +21,10 @@
     item.version && `v${item.version}`, PL_KIND[item.kind] || item.kind, item.size && plSize(item.size), item.author,
     !installed && plugin.stars ? `★ ${plugin.stars}` : "",
   ].filter(Boolean));
+  const COLLECTION_TYPES = new Set(["table", "repeater", "sequence"]);
+  const isCollection = (type) => COLLECTION_TYPES.has(type);
+  const cloneJson = (v) => (v == null ? [] : JSON.parse(JSON.stringify(v)));
+
   let draft = $state(untrack(() => Object.fromEntries(fields.map((field) => [field.key, initialValue(field)]))));
   let shown = $state({});
   let toggling = $state(false);
@@ -30,6 +36,7 @@
     if (field.type === "password") return "";
     if (field.type === "bool") return Boolean(value);
     if (field.type === "select") return field.options?.includes(value) ? value : field.options?.[0] ?? "";
+    if (isCollection(field.type)) return Array.isArray(value) ? cloneJson(value) : [];
     return value ?? "";
   }
 
@@ -39,10 +46,7 @@
     }
   });
 
-  async function toggle(event) {
-    const input = event.currentTarget;
-    const next = input.checked;
-    input.checked = !next;
+  async function toggle(next) {
     toggling = true;
     try { await setConnectionPluginEnabled(installed.id, next); }
     finally { toggling = false; }
@@ -51,6 +55,7 @@
   function settingValue(type, value) {
     if (type === "number") return value === "" || value == null ? null : Number(value);
     if (type === "password") return (value ?? "").trim();
+    if (isCollection(type)) return Array.isArray(value) ? value : [];
     return value;
   }
 
@@ -58,7 +63,11 @@
     const { key, type } = field;
     if (!Object.hasOwn(draft, key)) return [];
     const value = settingValue(type, draft[key]);
-    return Object.is(value, settingValue(type, initialValue(field))) ? [] : [[key, value]];
+    const initial = settingValue(type, initialValue(field));
+    if (isCollection(type)) {
+      return JSON.stringify(value) === JSON.stringify(initial) ? [] : [[key, value]];
+    }
+    return Object.is(value, initial) ? [] : [[key, value]];
   })));
 
   async function save() {
@@ -88,14 +97,80 @@
 
 {#snippet details()}
   <div class="plg-meta">
-    {#if item.official}<span class="plg-b ok">{@html icon("shield")}официальный</span>
-    {:else}<span class="plg-b warn">неофициальный</span>{/if}
+    <span class="plg-b">{item.official ? "официальный" : "сообщество"}</span>
     {#each metadata as value}<span>{value}</span>{/each}
     {#if url}<a class="lnk" href={url} target="_blank" rel="noopener">{@html icon("ext")}код</a>{/if}
   </div>
 {/snippet}
 
-{#if !installed}
+{#snippet fieldControl(field, id)}
+  {@const value = installed.values?.[field.key]}
+  {#if field.type === "select"}
+    <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+      {#each field.options || [] as option}<option>{option}</option>{/each}
+    </select>
+  {:else if field.type === "textarea"}
+    <textarea {id} rows="4" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
+  {:else if field.type === "password"}
+    <input {id} type="password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+      data-k={field.key} data-type={field.type}
+      placeholder={value ? "задан — пусто, чтобы не менять" : "ключ или токен"} bind:value={draft[field.key]}>
+  {:else if field.type === "number"}
+    <input {id} type="number" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+  {:else}
+    <input {id} type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+  {/if}
+{/snippet}
+
+{#if inline}
+  {#if fields.length}
+    <section class="sec">
+      <div class="sec-h"><h2>Настройки</h2></div>
+      <div class="sec-b">
+        {#each fields as field (field.key)}
+          {@const id = "pl-setting-" + field.key}
+          <div class="f" class:wide={field.type === "textarea" || isCollection(field.type)}>
+            <label for={id}>{field.label || field.key}</label>
+            {#if field.type === "bool"}
+              <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
+                onchange={(next) => { draft[field.key] = next; }} />
+            {:else if isCollection(field.type)}
+              <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
+                onchange={(next) => { draft[field.key] = next; }} />
+            {:else}
+              {@render fieldControl(field, id)}
+            {/if}
+            {#if field.hint}<small>{field.hint}</small>{/if}
+          </div>
+        {/each}
+        {#if Object.keys(changes).length}
+          <div class="f">
+            <label for="pl-save">Есть несохранённые изменения</label>
+            <button id="pl-save" class="btn primary save" type="button" data-pl-save={installed.id} disabled={saving} onclick={save}>Сохранить</button>
+          </div>
+        {/if}
+      </div>
+    </section>
+  {/if}
+  {#if training !== undefined && training}
+    <section class="sec">
+      <div class="sec-h"><h2>Обучение</h2></div>
+      <div class="sec-b">
+        <div class="f"><label for="pl-training">Записи и дообучение</label><a id="pl-training" class="btn" href="/training">Открыть</a></div>
+      </div>
+    </section>
+  {/if}
+  {#if installed.running && installed.actions?.length}
+    <section class="sec">
+      <div class="sec-h"><h2>Действия</h2></div>
+      <div class="sec-b svc-inline">
+        {#key installed.id + ":" + installed.version}
+          <CardActions id={installed.id} actions={installed.actions} />
+        {/key}
+      </div>
+    </section>
+  {/if}
+{:else if !installed}
   <p class="cn-about">{plugin.description || "Без описания"}</p>
   {@render details()}
   <div class="row cn-foot"><span class="spacer"></span>
@@ -117,6 +192,13 @@
         {#if field.type === "bool"}
           <div class="f">
             <label class="sw"><input type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}><span class="tr"></span>{@render label()}</label>
+            {#if field.hint}<small class="muted">{field.hint}</small>{/if}
+          </div>
+        {:else if isCollection(field.type)}
+          <div class="f wide">
+            <label for={id}>{@render label()}</label>
+            <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
+              onchange={(next) => { draft[field.key] = next; }} />
             {#if field.hint}<small class="muted">{field.hint}</small>{/if}
           </div>
         {:else}
@@ -161,7 +243,7 @@
       {/each}
     </div>
   {:else if training !== undefined}
-    {#if training}<div><a class="btn primary" href="/training">Открыть обучение</a></div>{/if}
+    {#if training}<div><a class="btn primary" href="/plugins/training">Открыть обучение</a></div>{/if}
   {:else if !guidedYandex && !fields.length && !installed.actions?.length}
     <p class="note">У этого плагина нет настроек: он просто работает. Выключить или удалить его можно ниже.</p>
   {/if}
@@ -173,17 +255,14 @@
   <div class="cx-plug">
     <div class="cx-plug-h">
       <span class="cx-plug-n">{@html icon("puzzle")}<b>О плагине</b></span>
-      <label class="sw" data-tip={installed.enabled ? "Выключить" : "Включить"}>
-        <input type="checkbox" data-pl-on={installed.id} checked={installed.enabled} disabled={toggling}
-          aria-label={installed.enabled ? "Выключить" : "Включить"} onchange={toggle}><span class="tr"></span>
-      </label>
+      <div style="max-width: 100%; width: 8.5rem"><SettingSelect label="Состояние плагина" value={!!installed.enabled} disabled={toggling} onchange={toggle} /></div>
     </div>
     {@render details()}
     {#if installed.error}<p class="note bad">{installed.error}</p>
     {:else if installed.status && installed.enabled}<p class="note">{installed.status}</p>{/if}
     <div class="row">
       {#if plHasUpdate(installed, update)}
-        <button class="btn sm" type="button" data-pl-update={installed.id} onclick={(event) => updateConnectionPlugin(installed.id, event.currentTarget)}>Обновить до {update.version}</button>
+        <button class="btn sm" type="button" data-pl-update={installed.id} onclick={(event) => updateConnectionPlugin(installed.id, event.currentTarget)}>Обновить до {update.version || update.release_tag}</button>
       {/if}
       <span class="spacer"></span>
       <button class="btn sm ghost danger" type="button" data-pl-del={installed.id} onclick={(event) => removeConnectionPlugin(installed.id, event.currentTarget)}>Удалить плагин</button>

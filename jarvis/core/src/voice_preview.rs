@@ -309,7 +309,7 @@ impl Sample {
         bytes
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() <= HEADER
             || bytes.len() > MAX_FILE
             || bytes.len() % 2 != 0
@@ -495,6 +495,7 @@ impl Engine {
             "chatgpt" => chatgpt::ChatGptSession::open(
                 &self.rt,
                 chatgpt::Open {
+                    dot_id: String::new(),
                     host: self.host.clone(),
                     voice: profile.voice,
                     thread: serde_json::Value::Null,
