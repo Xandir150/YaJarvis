@@ -188,6 +188,11 @@
      },
      "type": "array"
     },
+    "cleaning_mode": {
+     "description": "Только для Tehdom, когда режим явно назван. Для clean_room укажи комнату или комнаты, для start всего дома — entity_id пылесоса. sweep — пропылесосить, mop — помыть, both — оба действия. Для «убери» и «запусти пылесос» без режима пропусти поле.",
+     "enum": ["sweep", "mop", "both"],
+     "type": "string"
+    },
     "room": {
      "description": "название комнаты для clean_room",
      "type": "string"

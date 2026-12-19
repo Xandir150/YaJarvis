@@ -347,7 +347,16 @@ impl Client {
             }
         }
 
-        let Some(intent) = parse_intent(text) else {
+        // Only HA understands a floor-washing request. Keep the shared
+        // parser's safeguards without triggering other vendors' vacuum.start.
+        let floor_text;
+        let input = if commands::floor_command(&bare_text) {
+            floor_text = format!("убери {bare_text}");
+            &floor_text
+        } else {
+            text
+        };
+        let Some(intent) = parse_intent(input) else {
             return json!({"handled": false, "answer": ""});
         };
 

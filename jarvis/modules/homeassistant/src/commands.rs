@@ -20,13 +20,50 @@ pub(crate) fn binding_name(r: &Room, name: &str) -> bool {
 pub(crate) fn binding_mention(text: &str, r: &Room) -> bool {
     room_mention(text, &r.name) || r.aliases.iter().any(|a| room_mention(text, a))
 }
+
+fn without_rooms(text: &str, rooms: &[Room]) -> String {
+    text.split_whitespace().filter(|word| {
+        !rooms.iter().any(|r| {
+            std::iter::once(&r.name).chain(&r.aliases).any(|name| {
+                room_mention(text, name) && norm(name).split_whitespace().any(|part| room_mention(word, part))
+            })
+        })
+    }).collect::<Vec<_>>().join(" ")
+}
+
+// A mode alone can imply the entire map ("запусти влажную уборку").
+// Unknown words might be a room name. Never silently widen that request.
+fn whole_home(text: &str) -> bool {
+    text.split_whitespace().all(|w| matches!(w,
+        "включи" | "запусти" | "начни" | "сделай" | "убери" | "уберись" |
+        "пылесос" | "пылик" | "робот" | "пылесоса" | "уборку" | "уборки" |
+        "пропылесось" | "пылесось" | "помой" | "вымой" | "протри" | "подмети" |
+        "пол" | "полы" | "весь" | "всю" | "все" | "всей" | "всем" | "всех" |
+        "дом" | "доме" | "дому" | "квартиру" | "квартире" | "комнаты" | "комнатах" |
+        "везде" | "повсюду" | "и" | "с" | "в" | "во" | "по" | "на" | "только" |
+        "режим" | "режиме" | "дома" | "полов" | "мытья" | "мойки" | "робота" | "сухую" | "влажную" | "мокрую" | "комбинированную" |
+        "совмещенную" | "сухой" | "влажной" | "мойку" | "мойкой" | "мытьем" | "мытье"
+    )) && (!text.contains("комнат") || text.contains("все комнаты") || text.contains("всех комнатах"))
+}
+
+pub(crate) fn floor_command(text: &str) -> bool {
+    ["помой ", "вымой ", "протри ", "подмети ", "пылесось "].iter().any(|v| text.starts_with(v))
+}
+
 impl Client {
     pub(crate) fn intent(&self, text: &str) -> bool {
         if !self.cfg.ready() {
             return false;
         }
         let n = bare(text);
+        if floor_command(&n) {
+            return whole_home(&without_rooms(&n, &self.cfg.rooms));
+        }
+        if n == "уберись" || (n.starts_with("убери ") && whole_home(&n)) {
+            return true;
+        }
         if ![
+            "сделай ",
             "включи ",
             "запусти ",
             "убери ",
@@ -112,7 +149,28 @@ impl Client {
             ""
         };
         let mut rooms_matched: Vec<&str> = Vec::new();
+        let mut mode = None;
         if action == "start" {
+            if n.split_whitespace().any(|w| matches!(w, "не" | "кроме" | "или" | "без" | "через" | "если")) {
+                return "Не запускаю уборку. Уточни комнаты и режим одной командой.".into();
+            }
+            let scope = if matching.len() == 1 {
+                let name = norm(matching[0].name());
+                format!(" {n} ").replace(&format!(" {name} "), " ").trim().to_string()
+            } else {
+                n.clone()
+            };
+            mode = cleaning::Mode::from_speech(&n);
+            if mode.is_some() && !whole_home(&without_rooms(&scope, &self.cfg.rooms)) {
+                return "Не понял, где и как убрать. Уточни комнату и режим.".into();
+            }
+            if let Some((first, second)) = n.split_once(" и ")
+                && [first, second].iter().all(|part| self.cfg.rooms.iter().any(|r| binding_mention(part, r)))
+                && let (Some(left), Some(right)) = (cleaning::Mode::from_speech(first), cleaning::Mode::from_speech(second))
+                && left != right
+            {
+                return "Не запускаю разные режимы одновременно. Попроси убрать комнаты по отдельности.".into();
+            }
             for r in &self.cfg.rooms {
                 if binding_mention(&n, r)
                     && (entity.is_empty() || r.vacuum.is_empty() || r.vacuum == entity)
@@ -123,13 +181,11 @@ impl Client {
             }
             if !rooms_matched.is_empty() {
                 action = "clean_room";
-            } else if n.starts_with("убери ")
-                || n.starts_with("пропылесось ")
-                || [" в ", " на кухн", "комнат", "спальн", "коридор", "гостин"]
-                    .iter()
-                    .any(|w| format!(" {n} ").contains(w))
+            } else if !whole_home(&scope) && (mode.is_some() || n.starts_with("убери ")
+                || [" в ", "кухн", "комнат", "спальн", "коридор", "гостин"]
+                    .iter().any(|w| format!(" {n} ").contains(w)))
             {
-                return "Для этой комнаты ещё не настроена уборка в подключении Home Assistant. Всю квартиру вместо неё не запускаю.".into();
+                return "Не нашёл комнату в настройках уборки. Всю квартиру вместо неё не запускаю.".into();
             }
         }
         if entity.is_empty() && action != "clean_room" {
@@ -140,11 +196,23 @@ impl Client {
             }
             .into();
         }
-        let payload = if rooms_matched.len() > 1 {
+        let mut payload = if rooms_matched.len() > 1 {
             json!({"entity_id": entity, "action": action, "rooms": rooms_matched})
         } else {
             json!({"entity_id": entity, "action": action, "room": rooms_matched.first().copied().unwrap_or("")})
         };
+        if let Some(mode) = mode {
+            // Ordinary HA used to accept «пропылесось» as a normal room command.
+            let tehdom_room = self.cfg.rooms.iter().any(|r| {
+                rooms_matched.contains(&r.name.as_str())
+                    && (entity.is_empty() || r.vacuum == entity)
+                    && cleaning::target(&r.vacuum, &entities).is_some()
+            });
+            if mode != cleaning::Mode::Sweep || cleaning::target(entity, &entities).is_some() || tehdom_room
+            {
+                payload["cleaning_mode"] = json!(mode);
+            }
+        }
         self.control(payload).await
     }
 }

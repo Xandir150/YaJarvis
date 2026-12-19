@@ -80,7 +80,20 @@ impl Client {
             _ => {}
         }
 
+        let mode = match a.get("cleaning_mode") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(serde_json::from_value::<cleaning::Mode>(value.clone())
+                .map_err(|_| "Не понял режим уборки. Выбери сухую, влажную или обе.")?),
+        };
         let entity = get("entity_id").to_string();
+        if mode.is_some() && action != "clean_room" {
+            if !matches!(action, "start" | "turn_on") || !entity.starts_with("vacuum.")
+                || !get("room").is_empty() || !get("area").is_empty()
+                || a.get("rooms").is_some_and(|v| !v.is_null())
+            {
+                return Err("Не могу выбрать режим. Для уборки комнаты используй clean_room.".into());
+            }
+        }
         let area_arg = get("area");
 
         // Area-level turn_on / turn_off / toggle without specific entity_id
@@ -121,7 +134,7 @@ impl Client {
         };
 
         if action == "clean_room" {
-            return self.action_clean_room(a, &entities).await;
+            return self.action_clean_room(a, &entities, mode).await;
         }
 
         if action == "status" {
@@ -138,6 +151,10 @@ impl Client {
         // устройство в сети. Команду всё равно отправляем, недоступность называем, только если она не прошла.
         let unavailable = (e.state == "unavailable").then(|| e.name().to_string());
         let domain = entity.split('.').next().unwrap_or("").to_string();
+
+        if let Some(mode) = mode {
+            return self.clean_with_mode(&entity, &entities, &[], mode).await;
+        }
 
         if action == "set_climate" {
             if domain != "climate" {
@@ -479,6 +496,7 @@ impl Client {
         &self,
         a: &serde_json::Map<String, Value>,
         entities: &[Entity],
+        mode: Option<cleaning::Mode>,
     ) -> Result<String, String> {
         let entity_filter = a.get("entity_id").and_then(Value::as_str).unwrap_or("").trim();
         let find = |id: &str| entities.iter().find(|e| e.entity_id == id);
@@ -544,6 +562,10 @@ impl Client {
             if !resolved.iter().any(|existing| existing.name == matches[0].name) {
                 resolved.push(matches[0]);
             }
+        }
+
+        if let Some(mode) = mode {
+            return self.clean_with_mode(&resolved[0].vacuum, entities, &resolved, mode).await;
         }
 
         // Single room preserves exact legacy behavior + ack wait

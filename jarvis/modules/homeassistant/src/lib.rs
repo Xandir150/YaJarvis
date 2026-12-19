@@ -1,5 +1,6 @@
 //! Home Assistant: самостоятельный модуль, без зависимости от ядра и Go.
 mod automations;
+mod cleaning;
 mod commands;
 mod control;
 mod fast;
@@ -1110,6 +1111,9 @@ impl Client {
         let has = |d: &str| filtered.iter().any(|e| e.domain() == d);
         if has("vacuum") {
             text += "Выключить пылесос означает остановить уборку: действие stop для vacuum. Переключатели дочерних функций не управляют питанием робота. ";
+            for robot in filtered.iter().filter(|e| e.domain() == "vacuum" && cleaning::target(&e.entity_id, &entities).is_some()) {
+                text += &format!("Для {} в Tehdom используй clean_room для комнат или start для всего дома. Укажи cleaning_mode только по явной просьбе (пропылесось — sweep, помой — mop, оба — both). Для «убери» или «запусти пылесос» без режима пропусти cleaning_mode. Не меняй select. ", robot.entity_id);
+            }
             if !self.cfg.default_vacuum.is_empty() {
                 text += &format!("Пылесос по умолчанию: {}. ", self.cfg.default_vacuum);
             }

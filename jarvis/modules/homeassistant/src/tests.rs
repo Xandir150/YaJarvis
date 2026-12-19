@@ -1881,3 +1881,90 @@ async fn relay_backlight_is_found_as_a_light_by_both_names_and_a_wrong_domain_is
     let err = ha.request(ask(json!({"action":"turn_on","entity_id":"light.nothing_like_it"}))).await.unwrap();
     assert!(err.as_str().unwrap().contains("не найден"), "{err}");
 }
+
+async fn tehdom_robot() -> (Server, Vec<Room>) {
+    let mut info = entity("sensor.robot_room_information", "unknown");
+    info.attributes = json!({"rooms":[{"id":23,"name":"Кухня"},{"id":4,"name":"Спальня"},{"id":7,"name":"Холл"}]});
+    let mut selector = entity("select.robot_cleaning_mode", "unknown");
+    selector.attributes = json!({"options":["sweep","mop","both"]});
+    let entities = vec![
+        entity("vacuum.robot", "docked"),
+        entity("text.robot_start_vacuum_room_sweep", ""),
+        info, selector,
+    ];
+    let devices = entities.iter().map(|e| (e.entity_id.clone(), "robot".to_string())).collect();
+    let mut rooms = rooms::discover(&entities, &devices);
+    rooms.truncate(2); // the whole map also includes rooms without a voice binding
+    rooms[0].room_ids = "99".into(); // the map changed after discovery
+    (server(entities).await, rooms)
+}
+
+#[tokio::test]
+async fn voice_tehdom_cleaning_modes_are_per_request() {
+    let (s, rooms) = tehdom_robot().await;
+    let ha = HomeAssistant::new().unwrap();
+    for (command, value) in [
+        ("Джарвис, пропылесось кухню!", "'23;sweep'"),
+        ("Помой пол на кухне", "'23;mop'"),
+        ("Запусти пылесос в режиме мытья полов на кухне", "'23;mop'"),
+        ("Пропылесось и помой кухню и спальню", "'23,4;both'"),
+        ("Запусти влажную уборку в спальне", "'4;mop'"),
+        ("Сделай сухую и влажную уборку на кухне", "'23;both'"),
+        ("Запусти сухую уборку", "'23,4,7;sweep'"),
+        ("Помой полы во всей квартире", "'23,4,7;mop'"),
+        ("Убери кухню", "'23'"),
+        ("Запусти пылесос на кухне и в спальне", "'23,4'"),
+    ] {
+        assert_eq!(ha.request(params(&s, "intent", json!(command), rooms.clone())).await.unwrap(), true, "{command}");
+        let answer = ha.request(params(&s, "fast", json!(command), rooms.clone())).await.unwrap();
+        assert_eq!(answer["ok"], true, "{command}: {answer}");
+        let posts = std::mem::take(&mut *s.state.posts.lock().unwrap());
+        assert_eq!(posts, vec![("text/set_value".into(), json!({
+            "entity_id":"text.robot_start_vacuum_room_sweep","value":value
+        }))], "{command}");
+    }
+    for command in ["Запусти пылесос", "Убери всю квартиру", "Уберись"] {
+        assert_eq!(ha.request(params(&s, "intent", json!(command), rooms.clone())).await.unwrap(), true);
+        ha.request(params(&s, "command", json!(command), rooms.clone())).await.unwrap();
+        let posts = std::mem::take(&mut *s.state.posts.lock().unwrap());
+        assert_eq!(posts, vec![("vacuum/start".into(), json!({"entity_id":"vacuum.robot"}))]);
+    }
+    for command in ["Помой посуду на кухне", "Протри стол в спальне"] {
+        assert_eq!(ha.request(params(&s, "intent", json!(command), rooms.clone())).await.unwrap(), false);
+    }
+}
+
+#[tokio::test]
+async fn model_tehdom_cleaning_does_not_set_a_default_or_widen_scope() {
+    let (s, rooms) = tehdom_robot().await;
+    let ha = HomeAssistant::new().unwrap();
+    for (request, value) in [
+        (json!({"action":"clean_room","rooms":["Спальня","Кухня"],"cleaning_mode":"both"}), "'4,23;both'"),
+        (json!({"action":"clean_room","room":"Кухня","cleaning_mode":"mop"}), "'23;mop'"),
+        (json!({"action":"clean_room","room":"Кухня"}), "'23'"),
+        (json!({"action":"start","entity_id":"vacuum.robot","cleaning_mode":"sweep"}), "'23,4,7;sweep'"),
+    ] {
+        ha.request(params(&s, "control", json!(request.to_string()), rooms.clone())).await.unwrap();
+        let posts = std::mem::take(&mut *s.state.posts.lock().unwrap());
+        assert_eq!(posts, vec![("text/set_value".into(), json!({
+            "entity_id":"text.robot_start_vacuum_room_sweep","value":value
+        }))], "{request}");
+    }
+    for request in [
+        json!({"action":"clean_room","room":"Кухня","cleaning_mode":"invalid"}),
+        json!({"action":"clean_room","room":"Кабинет","cleaning_mode":"both"}),
+        json!({"action":"start","room":"Кухня","entity_id":"vacuum.robot","cleaning_mode":"mop"}),
+        json!({"action":"clean_room","rooms":[],"cleaning_mode":"sweep"}),
+    ] {
+        ha.request(params(&s, "control", json!(request.to_string()), rooms.clone())).await.unwrap();
+    }
+    for command in ["Помой посуду на кухне", "Протри стол в спальне", "Помой пол в кабинете",
+        "Пропылесось кроме кухни", "Запусти влажную уборку лоджии", "Пропылесось кухню и помой спальню"] {
+        ha.request(params(&s, "command", json!(command), rooms.clone())).await.unwrap();
+    }
+    s.state.entities.lock().unwrap().iter_mut().find(|e| e.domain() == "text").unwrap().state = "unavailable".into();
+    ha.request(params(&s, "command", json!("Пропылесось кухню"), rooms.clone())).await.unwrap();
+    s.state.entities.lock().unwrap().retain(|e| e.domain() != "select");
+    ha.request(params(&s, "command", json!("Помой кухню"), rooms)).await.unwrap();
+    assert!(s.state.posts.lock().unwrap().is_empty());
+}
