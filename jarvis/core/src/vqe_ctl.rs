@@ -23,7 +23,7 @@ pub struct VqeStatus {
     pub muted: bool,
 }
 
-#[cfg(any(any(target_os = "linux", target_os = "android"), test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn elf_userland(path: &std::path::Path) -> Option<&'static str> {
     use std::io::Read;
     let mut header = [0u8; 20];
@@ -38,7 +38,7 @@ pub(crate) fn elf_userland(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
-#[cfg(any(any(target_os = "linux", target_os = "android"), test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn detect_userland_in(paths: &[&std::path::Path]) -> Option<&'static str> {
     paths.iter().find_map(|p| elf_userland(p))
 }
@@ -62,7 +62,7 @@ pub(crate) fn detect_station_userland(data_dir: &std::path::Path) -> Option<&'st
     }
 }
 
-#[cfg(any(any(target_os = "linux", target_os = "android"), test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 #[allow(dead_code)]
 fn write_executable_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;

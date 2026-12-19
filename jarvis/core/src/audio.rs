@@ -566,7 +566,7 @@ pub fn send_wav(sock: &std::path::Path, wav: &std::path::Path) -> std::io::Resul
 }
 
 /// Причина отсутствия сигнала с микрофона на Linux-колонке по результатам диагностики.
-#[cfg(any(any(target_os = "linux", target_os = "android"), test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn why_from_state(
     no_mic: bool,
     no_alice: bool,

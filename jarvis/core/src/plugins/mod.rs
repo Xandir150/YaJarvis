@@ -590,7 +590,7 @@ pub struct Host {
 }
 
 pub fn arch() -> &'static str {
-    if cfg!(target_arch = "arm") { "armv7" } else if cfg!(target_arch = "aarch64") { "arm64" } else { std::env::consts::ARCH }
+    jarvis_station::arch()
 }
 
 impl Inner {

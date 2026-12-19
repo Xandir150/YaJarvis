@@ -136,7 +136,7 @@ pub struct CmdSpotter {
     active: Arc<AtomicBool>,
 }
 
-#[cfg(any(any(target_os = "linux", target_os = "android"), test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn elf_arch(path: &Path) -> Option<(u8, u16)> {
     use std::io::Read;
     let mut header = [0; 20];
