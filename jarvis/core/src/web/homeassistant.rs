@@ -114,8 +114,36 @@ pub async fn phrases(State(app): State<App>) -> Response {
     }
 }
 
+/// Чем слушаются фразы: `station` (распознавание Яндекса) или `vosk` (плагин «Быстрые фразы»).
+fn phrase_engine(app: &App) -> &'static str {
+    if app.store.with(|s| s.ha_phrase_engine == crate::phrasespot::ENGINE_STATION) { crate::phrasespot::ENGINE_STATION } else { "vosk" }
+}
+
 pub async fn vosk_status(State(app): State<App>) -> Response {
-    reply(StatusCode::OK, json!({"vosk": vosk_state(&app, "status").await}))
+    let engine = phrase_engine(&app);
+    // при распознавании Яндекса сервер Vosk не нужен: не ищем его в сети зря
+    let vosk = if engine == crate::phrasespot::ENGINE_STATION {
+        json!({"installed": app.plugins.provider("vosk").is_ok()})
+    } else {
+        vosk_state(&app, "status").await
+    };
+    reply(StatusCode::OK, json!({"vosk": vosk, "engine": engine}))
+}
+
+/// Выбор распознавателя фраз в разделе «Активаторы».
+pub async fn set_phrase_engine(State(app): State<App>, Json(input): Json<Value>) -> Response {
+    let engine = match input["engine"].as_str() {
+        Some(crate::phrasespot::ENGINE_STATION) => crate::phrasespot::ENGINE_STATION,
+        Some("vosk") => "",
+        _ => return bad("Неизвестный способ распознавания фраз"),
+    };
+    match app.store.update(|s| -> Result<(), std::io::Error> {
+        s.ha_phrase_engine = engine.to_string();
+        Ok(())
+    }) {
+        Ok(()) => reply(StatusCode::OK, json!({"engine": phrase_engine(&app)})),
+        Err(e) => bad(e.to_string()),
+    }
 }
 
 /// Поискать Vosk-сервер в домашней сети заново.

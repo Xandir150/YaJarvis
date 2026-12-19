@@ -480,6 +480,9 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ha_bridge_token: String,
     pub ha_sound_target: String,
+    /// Чем слушать фразы-активаторы: пусто — плагин «Быстрые фразы» (Vosk), `station` — распознавание Яндекса.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ha_phrase_engine: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nd")]
     pub ha_phrases: Vec<HaPhrase>,
     pub password_hash: String,
@@ -619,6 +622,7 @@ impl Default for Settings {
             home_assistant: Value::Object(Map::new()),
             ha_bridge_token: String::new(),
             ha_sound_target: String::new(),
+            ha_phrase_engine: String::new(),
             ha_phrases: vec![],
             password_hash: String::new(),
             session_key: rand_hex(32),

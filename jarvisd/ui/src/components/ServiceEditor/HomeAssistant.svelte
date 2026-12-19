@@ -21,6 +21,8 @@
   let sections = ["Подключение", "Активаторы", "Уборка", "Голос", "Мост", "Фразы"];
   let triggers = $state.raw([]);
   let vosk = $state.raw(null);
+  // чем слушать фразы: "vosk" (сервер дома) или "station" (распознавание Яндекса, как у Алисы)
+  let phraseEngine = $state("vosk");
   let triggersErr = $state("");
   let triggersLoading = $state(false);
 
@@ -28,7 +30,7 @@
     triggersLoading = true;
     triggersErr = "";
     void api("GET", "/api/home-assistant/vosk")
-      .then(data => { vosk = data.vosk || null; })
+      .then(data => { vosk = data.vosk || null; phraseEngine = data.engine || "vosk"; })
       .catch(() => {});
     try {
       const data = await api("GET", "/api/home-assistant/phrases");
@@ -56,6 +58,14 @@
       vosk = (await api("POST", "/api/home-assistant/vosk/discover", {})).vosk || null;
       if (!vosk?.ok) throw new Error(vosk?.error || "Vosk-сервер не найден");
     }, "Vosk-сервер найден");
+  }
+
+  function setPhraseEngine(event, engine) {
+    if (engine === phraseEngine) return;
+    return act(event.currentTarget, async () => {
+      phraseEngine = (await api("POST", "/api/home-assistant/phrase-engine", { engine })).engine || "vosk";
+      await loadTriggers();
+    }, engine === "station" ? "Фразы слушает распознавание Яндекса" : "Фразы слушает Vosk");
   }
 
   function copyDocker() {
@@ -505,9 +515,20 @@
 </div>
   {:else if section === "Активаторы"}
 <h3>Фразы-активаторы</h3>
-<p class="note">«Джарвис, включи пылесос» — и сценарий Home Assistant запускается сразу, не дожидаясь ответа ИИ. Фразы берутся из автоматизаций с триггером «Предложение» (до 10 вариантов на сценарий). Их 10 секунд после слова «Джарвис» слушает Vosk у вас дома.</p>
+<p class="note">«Джарвис, включи пылесос» — и сценарий Home Assistant запускается сразу, не дожидаясь ответа ИИ. Фразы берутся из автоматизаций с триггером «Предложение» (до 10 вариантов на сценарий). Их 10 секунд после слова «Джарвис» слушает распознаватель — выберите какой.</p>
+
+<div class="seg" role="group" aria-label="Чем слушать фразы">
+  <button type="button" class:on={phraseEngine === "station"} aria-pressed={phraseEngine === "station"} onclick={e => setPhraseEngine(e, "station")}>Яндекс, без сервера</button>
+  <button type="button" class:on={phraseEngine === "vosk"} aria-pressed={phraseEngine === "vosk"} onclick={e => setPhraseEngine(e, "vosk")}>Vosk у вас дома</button>
+</div>
 
 <ol class="steps">
+  {#if phraseEngine === "station"}
+  <li class="done">
+    <div class="st-h"><b>1. Распознавание Яндекса</b><span class="ok-tag">готово</span></div>
+    <p class="note">То же распознавание речи, которым пользуется Алиса на этой колонке: ни плагина, ни сервера, ни ключей. Сценарий запускается, когда вы договорили фразу целиком. Звук этих секунд уходит в облако Яндекса; если важно, чтобы он не покидал дом, выберите Vosk.</p>
+  </li>
+  {:else}
   <li class:done={vosk?.installed}>
     <div class="st-h"><b>1. Плагин «Быстрые фразы»</b>{#if vosk?.installed}<span class="ok-tag">установлен</span>{/if}</div>
     {#if vosk && !vosk.installed}
@@ -534,8 +555,9 @@
       <p class="note">Не находится? Укажите адрес вручную в «Подключения» → «Плагины» → «Быстрые фразы».</p>
     {/if}
   </li>
+  {/if}
   <li class:done={triggers.length > 0}>
-    <div class="st-h"><b>3. Фразы в сценариях</b>{#if triggers.length}<span class="ok-tag">{triggers.reduce((n, t) => n + t.phrases.length, 0)} фраз</span>{/if}</div>
+    <div class="st-h"><b>{phraseEngine === "station" ? 2 : 3}. Фразы в сценариях</b>{#if triggers.length}<span class="ok-tag">{triggers.reduce((n, t) => n + t.phrases.length, 0)} фраз</span>{/if}</div>
     {#if triggersErr}<p class="ha-error" role="alert">{triggersErr}</p>{/if}
     {#if triggers.length}
       <div class="trig-list">

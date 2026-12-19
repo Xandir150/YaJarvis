@@ -195,6 +195,7 @@ pub fn router(app: App) -> Router {
         .route("/api/home-assistant/phrases", get(homeassistant::phrases))
         .route("/api/home-assistant/vosk", get(homeassistant::vosk_status))
         .route("/api/home-assistant/vosk/discover", post(homeassistant::vosk_discover))
+        .route("/api/home-assistant/phrase-engine", post(homeassistant::set_phrase_engine))
         .route("/api/home-assistant/device", post(homeassistant::device))
         .route("/api/home-assistant/info", get(homeassistant::info))
         .route("/api/home-assistant/bridge-token", post(homeassistant::rotate_bridge_token).delete(homeassistant::clear_bridge_token))

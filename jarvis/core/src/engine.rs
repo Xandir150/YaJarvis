@@ -1398,7 +1398,7 @@ impl Engine {
                             .flat_map(|row| row["phrases"].as_array().into_iter().flatten())
                             .filter_map(|s| s.as_str().map(str::to_string)).collect();
                         e.add_local_phrases(&phrases);
-                        if !phrases.is_empty() && let Some(plugin) = e.phrase_plugin() {
+                        if !phrases.is_empty() && !e.phrase_station() && let Some(plugin) = e.phrase_plugin() {
                             e.rt.spawn(async move { let _ = plugin.call("status", serde_json::Value::Null).await; });
                         }
                     }
@@ -4819,7 +4819,7 @@ impl Engine {
                         log::info!("быстрые фразы: {len} из сценариев Home Assistant");
                     }
                     // заранее найти сервер, чтобы первая активация не ждала поиска в сети
-                    if len > 0 && let Some(plugin) = e.phrase_plugin() {
+                    if len > 0 && !e.phrase_station() && let Some(plugin) = e.phrase_plugin() {
                         let _ = plugin.call("status", serde_json::Value::Null).await;
                     }
                 }
@@ -4892,8 +4892,22 @@ impl Engine {
         true
     }
 
+    /// Чем слушать фразы: распознавание Яндекса, если оно выбрано в настройках, иначе плагин Vosk (если установлен).
+    pub fn phrase_backend(&self) -> Option<crate::phrasespot::Backend> {
+        if self.phrase_station() {
+            let language = self.store.with(|s| s.language.clone());
+            return Some(crate::phrasespot::Backend::Station { language });
+        }
+        self.phrase_plugin().map(crate::phrasespot::Backend::Plugin)
+    }
+
+    /// Фразы слушает распознавание Яндекса: сервер Vosk не нужен, искать его в сети незачем.
+    fn phrase_station(&self) -> bool {
+        self.store.with(|s| s.ha_phrase_engine == crate::phrasespot::ENGINE_STATION)
+    }
+
     fn start_phrase_spot(self: &Arc<Self>, preroll: &[i16], epoch: u64) {
-        let Some(plugin) = self.phrase_plugin() else {
+        let Some(plugin) = self.phrase_backend() else {
             *self.phrase_spot.lock().unwrap() = None;
             return;
         };

@@ -1,6 +1,7 @@
-//! Быстрые фразы-активаторы. После «Джарвис» 10 секунд звук параллельно с ИИ идёт в плагин
-//! «Быстрые фразы» (Vosk в домашней сети) вместе со списком фраз из сценариев Home Assistant.
-//! Плагин отвечает, когда фраза узнана, и ядро запускает сценарий без ожидания облака.
+//! Быстрые фразы-активаторы. После «Джарвис» 10 секунд звук параллельно с ИИ идёт распознавателю вместе со списком
+//! фраз из сценариев Home Assistant; когда фраза узнана, ядро запускает сценарий без ожидания облака.
+//! Распознавателей два ([`Backend`]): плагин «Быстрые фразы» (Vosk в домашней сети) и распознавание Яндекса,
+//! которым пользуется штатная Алиса (без сервера дома и без ключей, но звук этих секунд уходит в облако).
 
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -83,14 +84,81 @@ fn pcm_b64(pcm: &[i16]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// Чем слушать фразы.
+pub enum Backend {
+    /// Плагин «Быстрые фразы»: Vosk в домашней сети.
+    Plugin(Plugin),
+    /// Распознавание Яндекса (то же, что у штатной Алисы): без сервера дома.
+    Station { language: String },
+}
+
+/// Значение настройки `ha_phrase_engine`, выбирающее распознавание Яндекса; пустое — плагин Vosk.
+pub const ENGINE_STATION: &str = "station";
+
+/// Что значит расслышанный текст для списка фраз.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Verdict {
+    /// Сказана фраза из списка (в том виде, в каком она в списке).
+    Hit(String),
+    /// Пока не фраза, но может ею стать: начало одной из фраз, тишина или только слово активации.
+    Maybe,
+    /// Уже не станет ни одной фразой.
+    No,
+}
+
+/// Слова активации: их хвост попадает в начало записи («вис включи свет») и к фразе не относится.
+const WAKE_WORDS: &[&str] = &["джарвис", "алиса", "яндекс"];
+
+fn is_wake_tail(word: &str) -> bool {
+    word.chars().count() >= 2 && WAKE_WORDS.iter().any(|w| w.ends_with(word))
+}
+
+/// Сверка расслышанного текста (свободное распознавание, не грамматика Vosk) со списком фраз.
+/// Нужно точное совпадение целой фразы: «включи пылесос в гостиной» не запускает «включи пылесос».
+pub(crate) fn judge(heard: &str, phrases: &[String]) -> Verdict {
+    let full = norm(heard);
+    let mut variants = vec![full.as_str()];
+    match full.split_once(' ') {
+        Some((first, rest)) if is_wake_tail(first) => variants.push(rest),
+        None if is_wake_tail(&full) => return Verdict::Maybe,
+        _ => {}
+    }
+    if full.is_empty() {
+        return Verdict::Maybe;
+    }
+    for text in &variants {
+        if let Some(phrase) = phrases.iter().find(|p| norm(p) == *text) {
+            return Verdict::Hit(phrase.clone());
+        }
+    }
+    // слово может быть расслышано не до конца («включи пыле»), поэтому сравниваем началом строки
+    if variants.iter().any(|text| phrases.iter().any(|p| norm(p).starts_with(text))) {
+        Verdict::Maybe
+    } else {
+        Verdict::No
+    }
+}
+
+/// Есть ли в списке фраза длиннее с тем же началом: тогда после совпадения ждём дольше.
+pub(crate) fn has_longer(phrase: &str, phrases: &[String]) -> bool {
+    let start = format!("{} ", norm(phrase));
+    phrases.iter().any(|p| norm(p).starts_with(&start))
+}
+
 /// Запустить прослушивание. phrases — уже нормализованные (см. [`norm`]).
-pub fn start(rt: &tokio::runtime::Handle, plugin: Plugin, phrases: Arc<Vec<String>>, rate: usize, on_hit: OnHit) -> Spot {
+pub fn start(rt: &tokio::runtime::Handle, backend: Backend, phrases: Arc<Vec<String>>, rate: usize, on_hit: OnHit) -> Spot {
     let (tx, rx) = mpsc::channel::<Vec<i16>>(600);
     let done = Arc::new(AtomicBool::new(false));
     let spot = Spot { tx, until: Instant::now() + WINDOW, done: done.clone() };
     rt.spawn(async move {
         let started = Instant::now();
-        let hit = run(&plugin, &phrases, rate, rx).await;
+        let hit = match &backend {
+            Backend::Plugin(plugin) => run(plugin, &phrases, rate, rx).await,
+            Backend::Station { .. } if rate != crate::station_stt::RATE => {
+                Err(format!("распознавание Яндекса ждёт звук {} Гц, а не {rate}", crate::station_stt::RATE))
+            }
+            Backend::Station { language } => crate::station_stt::spot_phrase(rx, &phrases, language, WINDOW).await,
+        };
         match hit {
             Ok(Some(p)) => {
                 log::info!("быстрые фразы: «{p}» за {:.2} с после слова", started.elapsed().as_secs_f64());
@@ -155,6 +223,35 @@ pub struct Phrases {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heard_text_is_judged_against_the_phrase_list() {
+        let list: Vec<String> = ["включи пылесос", "включи свет", "включи свет на кухне", "ёлка зажгись"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let hit = |s: &str| Verdict::Hit(s.to_string());
+        assert_eq!(judge("Включи пылесос.", &list), hit("включи пылесос"));
+        assert_eq!(judge("елка, зажгись!", &list), hit("ёлка зажгись"));
+        // хвост слова активации в начале записи к фразе не относится
+        assert_eq!(judge("Джарвис, включи свет", &list), hit("включи свет"));
+        assert_eq!(judge("вис включи свет", &list), hit("включи свет"));
+        assert_eq!(judge("Алиса включи свет", &list), hit("включи свет"));
+        // ещё не фраза, но может ею стать
+        assert_eq!(judge("", &list), Verdict::Maybe);
+        assert_eq!(judge("джарвис", &list), Verdict::Maybe);
+        assert_eq!(judge("вис", &list), Verdict::Maybe);
+        assert_eq!(judge("включи", &list), Verdict::Maybe);
+        assert_eq!(judge("включи пыле", &list), Verdict::Maybe);
+        assert_eq!(judge("джарвис включи", &list), Verdict::Maybe);
+        // лишние слова: не фраза, сценарий не запускается
+        assert_eq!(judge("включи пылесос в гостиной", &list), Verdict::No);
+        assert_eq!(judge("не включи пылесос", &list), Verdict::No);
+        assert_eq!(judge("какая погода", &list), Verdict::No);
+        assert!(has_longer("включи свет", &list));
+        assert!(!has_longer("включи пылесос", &list));
+        assert!(!has_longer("включи свет на кухне", &list));
+    }
 
     #[test]
     fn phrases_are_normalized_like_vosk() {

@@ -66,7 +66,9 @@ fn end_event() -> String {
 enum Note {
     /// Итог распознавания (`endOfUtt`): лучшая гипотеза (может быть пустой — тишина).
     Final(String),
-    /// Промежуточный результат или не относящееся к делу.
+    /// Промежуточный результат: что расслышано к этому моменту (меняется, пока человек говорит).
+    Partial(String),
+    /// Не относящееся к делу.
     Other,
     Error(String),
 }
@@ -81,12 +83,8 @@ fn parse_note(text: &str) -> Note {
                 Some("OK") | None => {}
                 Some(code) => return Note::Error(format!("код {code}")),
             }
-            if p["endOfUtt"].as_bool() == Some(true) {
-                let best = p["recognition"][0]["normalized"].as_str().unwrap_or("").trim().to_string();
-                Note::Final(best)
-            } else {
-                Note::Other
-            }
+            let best = p["recognition"][0]["normalized"].as_str().unwrap_or("").trim().to_string();
+            if p["endOfUtt"].as_bool() == Some(true) { Note::Final(best) } else { Note::Partial(best) }
         }
         Some("EventException") | Some("Error") => {
             Note::Error(d["payload"]["error"]["message"].as_str().unwrap_or("ошибка распознавания").to_string())
@@ -139,10 +137,142 @@ async fn transcribe_at(url: &str, pcm: &[i16], language: &str, result_timeout: D
                     return Ok(text);
                 }
                 Note::Error(raw) => return Err(friendly_error(&raw)),
-                Note::Other => {}
+                Note::Partial(_) | Note::Other => {}
             },
             Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(closed()),
             Some(Ok(_)) => {}
+        }
+    }
+}
+
+/// Паузы, по которым быстрая фраза считается сказанной или несбывшейся.
+#[derive(Clone, Copy)]
+pub(crate) struct SpotTiming {
+    /// Расслышанное равно фразе и не меняется столько времени — фраза сказана.
+    pub hold: Duration,
+    /// То же, когда есть фраза длиннее с тем же началом («включи свет» и «включи свет на кухне»).
+    pub hold_longer: Duration,
+    /// Расслышанное уже не станет ни одной фразой и держится столько времени — отказ, не дожидаясь конца речи.
+    pub doomed: Duration,
+}
+
+impl Default for SpotTiming {
+    fn default() -> Self {
+        Self { hold: Duration::from_millis(450), hold_longer: Duration::from_millis(800), doomed: Duration::from_millis(400) }
+    }
+}
+
+/// Кадр звука для потокового распознавания: 50 мс (задержка не больше кадра).
+const SPOT_FRAME_BYTES: usize = RATE / 20 * 2;
+
+/// Быстрые фразы через распознавание Яндекса: звук с микрофона идёт на сервер по мере поступления, промежуточные
+/// результаты сверяются со списком фраз. `Ok(Some(фраза))` — сказана фраза из списка; `Ok(None)` — сказано другое,
+/// тишина или вышло время. Канал закрыт (разговор ушёл к ИИ) — сеанс тихо заканчивается.
+pub(crate) async fn spot_phrase(
+    rx: tokio::sync::mpsc::Receiver<Vec<i16>>,
+    phrases: &[String],
+    language: &str,
+    window: Duration,
+) -> Result<Option<String>, String> {
+    spot_phrase_at(crate::station_tts::URL, rx, phrases, language, window, SpotTiming::default()).await
+}
+
+async fn sleep_until_opt(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn spot_phrase_at(
+    url: &str,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<i16>>,
+    phrases: &[String],
+    language: &str,
+    window: Duration,
+    timing: SpotTiming,
+) -> Result<Option<String>, String> {
+    use crate::phrasespot::{Verdict, has_longer, judge};
+    let deadline = tokio::time::Instant::now() + window;
+    let mut ws = crate::station_tts::connect(url).await.map_err(|e| e.replace("синтезом", "распознаванием"))?;
+    let closed = || "Распознавание Яндекса закрыло соединение".to_string();
+    ws.send(Message::text(recognize_event(&crate::station_tts::message_id(), lang_tag(language))))
+        .await
+        .map_err(|_| closed())?;
+    let mut pending: Vec<u8> = Vec::with_capacity(SPOT_FRAME_BYTES * 2);
+    // (фраза из списка, расслышанный текст, с какого момента он не меняется)
+    let mut candidate: Option<(String, String, tokio::time::Instant)> = None;
+    let mut doomed: Option<(String, tokio::time::Instant)> = None;
+    loop {
+        let hit_at = candidate.as_ref().map(|(phrase, _, since)| {
+            *since + if has_longer(phrase, phrases) { timing.hold_longer } else { timing.hold }
+        });
+        let doomed_at = doomed.as_ref().map(|(_, since)| *since + timing.doomed);
+        tokio::select! {
+            pcm = rx.recv() => {
+                let Some(pcm) = pcm else {
+                    let _ = ws.close(None).await;
+                    return Ok(None);
+                };
+                pending.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
+                while pending.len() >= SPOT_FRAME_BYTES {
+                    let mut frame = STREAM_ID.to_be_bytes().to_vec();
+                    frame.extend(pending.drain(..SPOT_FRAME_BYTES));
+                    ws.send(Message::binary(frame)).await.map_err(|_| closed())?;
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = ws.close(None).await;
+                return Ok(None);
+            }
+            _ = sleep_until_opt(hit_at) => {
+                let _ = ws.close(None).await;
+                return Ok(candidate.map(|(phrase, _, _)| phrase));
+            }
+            _ = sleep_until_opt(doomed_at) => {
+                let _ = ws.close(None).await;
+                let heard = doomed.map(|(text, _)| text).unwrap_or_default();
+                log::info!("быстрые фразы: «{heard}» не начало ни одной фразы");
+                return Ok(None);
+            }
+            msg = ws.next() => match msg {
+                Some(Ok(Message::Text(t))) => match parse_note(t.as_str()) {
+                    Note::Partial(text) => match judge(&text, phrases) {
+                        Verdict::Hit(phrase) => {
+                            doomed = None;
+                            if candidate.as_ref().is_none_or(|(_, prev, _)| *prev != text) {
+                                candidate = Some((phrase, text, tokio::time::Instant::now()));
+                            }
+                        }
+                        Verdict::Maybe => {
+                            candidate = None;
+                            doomed = None;
+                        }
+                        Verdict::No => {
+                            candidate = None;
+                            if doomed.as_ref().is_none_or(|(prev, _)| *prev != text) {
+                                doomed = Some((text, tokio::time::Instant::now()));
+                            }
+                        }
+                    },
+                    Note::Final(text) => {
+                        let _ = ws.close(None).await;
+                        return Ok(match judge(&text, phrases) {
+                            Verdict::Hit(phrase) => Some(phrase),
+                            _ => {
+                                if !text.is_empty() {
+                                    log::info!("быстрые фразы: «{text}» не фраза из сценариев");
+                                }
+                                None
+                            }
+                        });
+                    }
+                    Note::Error(raw) => return Err(friendly_error(&raw)),
+                    Note::Other => {}
+                },
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(closed()),
+                Some(Ok(_)) => {}
+            }
         }
     }
 }
@@ -263,7 +393,7 @@ mod tests {
     #[test]
     fn parses_partial_final_and_errors() {
         let partial = r#"{"directive":{"payload":{"recognition":[{"normalized":"приве"}],"endOfUtt":false,"responseCode":"OK"},"header":{"name":"Result","namespace":"ASR"}}}"#;
-        assert_eq!(parse_note(partial), Note::Other);
+        assert_eq!(parse_note(partial), Note::Partial("приве".into()));
         let fin = r#"{"directive":{"payload":{"recognition":[{"normalized":"  Привет, Джарвис  "},{"normalized":"другое"}],"endOfUtt":true,"responseCode":"OK"},"header":{"name":"Result","namespace":"ASR"}}}"#;
         assert_eq!(parse_note(fin), Note::Final("Привет, Джарвис".into()));
         let silence = r#"{"directive":{"payload":{"recognition":[{"normalized":""}],"endOfUtt":true,"responseCode":"OK"},"header":{"name":"Result"}}}"#;
@@ -385,6 +515,181 @@ mod tests {
         assert!(recognize_at(&url, &json!({"audio_b64": "###"})).await.is_err());
         let not_wav = base64::engine::general_purpose::STANDARD.encode(b"hello hello hello hello hello hello hello hello");
         assert_eq!(recognize_at(&url, &json!({"audio_b64": not_wav})).await.unwrap_err(), "Нужен WAV 16 бит");
+    }
+
+    /// Поддельный uniproxy для быстрых фраз: после N-го кадра звука присылает очередной результат из сценария
+    /// (текст, итоговый ли он).
+    async fn fake_spot(listener: TcpListener, steps: Vec<(usize, &'static str, bool)>) {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let (mut frames, mut next) = (0usize, 0usize);
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(b) = msg {
+                assert_eq!(&b[..4], &1u32.to_be_bytes(), "номер потока в начале кадра");
+                assert_eq!(b.len() - 4, SPOT_FRAME_BYTES, "звук идёт кадрами по 50 мс");
+                frames += 1;
+                while next < steps.len() && steps[next].0 <= frames {
+                    let (_, text, fin) = steps[next];
+                    let note = json!({"directive":{"payload":{"recognition":[{"normalized":text}],"endOfUtt":fin,"responseCode":"OK"},"header":{"name":"Result"}}});
+                    if ws.send(Message::text(note.to_string())).await.is_err() {
+                        return;
+                    }
+                    next += 1;
+                }
+            }
+        }
+    }
+
+    /// Прогон быстрых фраз на поддельном сервере: `frames` кадров по 50 мс с шагом 10 мс, затем микрофон молчит,
+    /// но канал открыт (как в ядре), пока не придёт вердикт. Возвращает вердикт и время до него.
+    async fn spot_run(
+        steps: Vec<(usize, &'static str, bool)>,
+        frames: usize,
+        window: Duration,
+        timing: SpotTiming,
+    ) -> (Result<Option<String>, String>, Duration) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/uni.ws", listener.local_addr().unwrap());
+        tokio::spawn(fake_spot(listener, steps));
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<i16>>(600);
+        let feeder = tokio::spawn(async move {
+            for _ in 0..frames {
+                // кадры микрофона мельче сетевых: 2 × 25 мс = один кадр 50 мс
+                for _ in 0..2 {
+                    if tx.send(vec![100i16; SPOT_FRAME_BYTES / 4]).await.is_err() {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tx.closed().await;
+        });
+        let phrases: Vec<String> =
+            ["включи пылесос", "включи свет", "включи свет на кухне"].iter().map(|s| s.to_string()).collect();
+        let started = std::time::Instant::now();
+        let got = spot_phrase_at(&url, rx, &phrases, "ru", window, timing).await;
+        feeder.abort();
+        (got, started.elapsed())
+    }
+
+    const FAST: SpotTiming =
+        SpotTiming { hold: Duration::from_millis(120), hold_longer: Duration::from_millis(400), doomed: Duration::from_millis(120) };
+    const LONG: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn spot_hits_when_the_heard_phrase_stops_changing() {
+        let (got, took) = spot_run(vec![(2, "включи", false), (4, "включи пылесос", false)], 6, LONG, FAST).await;
+        assert_eq!(got.unwrap().as_deref(), Some("включи пылесос"));
+        assert!(took < Duration::from_secs(2), "итог сервера не ждём: {took:?}");
+    }
+
+    #[tokio::test]
+    async fn spot_waits_longer_when_a_longer_phrase_may_follow() {
+        // «включи свет» может продолжиться до «включи свет на кухне»: короткой паузы мало, срабатывает длинная фраза
+        let steps = vec![(2, "включи свет", false), (20, "включи свет на", false), (24, "включи свет на кухне", false)];
+        let (got, _) = spot_run(steps, 30, LONG, FAST).await;
+        assert_eq!(got.unwrap().as_deref(), Some("включи свет на кухне"));
+    }
+
+    #[tokio::test]
+    async fn spot_does_not_fire_when_speech_goes_on_past_the_phrase() {
+        let steps = vec![
+            (2, "включи пылесос", false),
+            (4, "включи пылесос в", false),
+            (6, "Включи пылесос в гостиной.", true),
+        ];
+        let (got, _) = spot_run(steps, 10, LONG, FAST).await;
+        assert_eq!(got.unwrap(), None, "«включи пылесос в гостиной» не запускает «включи пылесос»");
+    }
+
+    #[tokio::test]
+    async fn spot_gives_up_early_on_foreign_speech_and_takes_final_results() {
+        let (got, took) = spot_run(vec![(2, "какая погода", false)], 40, LONG, FAST).await;
+        assert_eq!(got.unwrap(), None);
+        assert!(took < Duration::from_secs(2), "отказ не ждёт конца окна: {took:?}");
+        // итог сервера с хвостом слова активации и знаками
+        let (got, _) = spot_run(vec![(3, "Джарвис, включи свет.", true)], 5, LONG, FAST).await;
+        assert_eq!(got.unwrap().as_deref(), Some("включи свет"));
+        // тишина: пустой итог
+        let (got, _) = spot_run(vec![(3, "", true)], 5, LONG, FAST).await;
+        assert_eq!(got.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn spot_ends_with_the_window_or_when_the_microphone_feed_is_dropped() {
+        let (got, took) = spot_run(vec![], 3, Duration::from_millis(300), FAST).await;
+        assert_eq!(got.unwrap(), None);
+        assert!(took >= Duration::from_millis(250) && took < Duration::from_secs(2), "{took:?}");
+        // ядро отдало разговор ИИ и бросило канал: сеанс заканчивается сразу
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/uni.ws", listener.local_addr().unwrap());
+        tokio::spawn(fake_spot(listener, vec![]));
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
+        drop(tx);
+        let started = std::time::Instant::now();
+        assert_eq!(spot_phrase_at(&url, rx, &[], "ru", LONG, FAST).await.unwrap(), None);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let (_tx, rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
+        let err = spot_phrase_at("http://127.0.0.1:9/uni.ws", rx, &[], "ru", LONG, FAST).await.unwrap_err();
+        assert!(err.starts_with("Нет связи с распознаванием Яндекса"), "{err}");
+    }
+
+    /// Речь для живой проверки: синтез станции (24 кГц) → 16 кГц.
+    async fn spoken(text: &str, speed: f64) -> Vec<i16> {
+        let pcm = crate::station_tts::synthesize(text, "zahar", "ru", speed, "").await.unwrap();
+        let samples: Vec<i16> = pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        resample(&samples, crate::station_tts::RATE as usize)
+    }
+
+    /// Живой прогон быстрых фраз: речь подаётся в темпе микрофона (кадры по 20 мс), потом идёт тишина.
+    /// Возвращает вердикт и сколько прошло от конца речи до него.
+    async fn live_spot(text: &str, speed: f64) -> (Option<String>, f64) {
+        let speech = spoken(text, speed).await;
+        let speech_secs = speech.len() as f64 / RATE as f64;
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<i16>>(600);
+        let feeder = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            let silence = vec![0i16; RATE / 4];
+            for chunk in silence.chunks(RATE / 50).chain(speech.chunks(RATE / 50)) {
+                tick.tick().await;
+                if tx.send(chunk.to_vec()).await.is_err() {
+                    return;
+                }
+            }
+            loop {
+                tick.tick().await;
+                if tx.send(vec![0i16; RATE / 50]).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let phrases: Vec<String> =
+            ["включи пылесос", "включи свет", "включи свет на кухне", "начни уборку"].iter().map(|s| s.to_string()).collect();
+        let started = std::time::Instant::now();
+        let got = spot_phrase(rx, &phrases, "ru", Duration::from_secs(10)).await.unwrap();
+        let after_speech = started.elapsed().as_secs_f64() - 0.25 - speech_secs;
+        feeder.abort();
+        eprintln!("«{text}» (темп {speed}): {got:?}, через {after_speech:.2} с после конца речи ({speech_secs:.2} с речи)");
+        (got, after_speech)
+    }
+
+    /// Живая проверка быстрых фраз на настоящем сервере Яндекса: `cargo test -- --ignored station_stt_live --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn station_stt_live_spots_phrases_and_ignores_longer_speech() {
+        for speed in [1.0, 0.8] {
+            let (got, after) = live_spot("включи пылесос", speed).await;
+            assert_eq!(got.as_deref(), Some("включи пылесос"));
+            assert!(after < 2.5, "слишком поздно: {after:.2} с");
+            let (got, _) = live_spot("Джарвис, включи свет", speed).await;
+            assert_eq!(got.as_deref(), Some("включи свет"));
+            let (got, _) = live_spot("включи свет на кухне", speed).await;
+            assert_eq!(got.as_deref(), Some("включи свет на кухне"));
+            let (got, _) = live_spot("включи пылесос в гостиной", speed).await;
+            assert_eq!(got, None, "лишние слова: сценарий не запускается");
+            let (got, _) = live_spot("какая сегодня погода в Москве", speed).await;
+            assert_eq!(got, None);
+        }
     }
 
     /// Живая проверка на настоящем сервере Яндекса: `cargo test -- --ignored station_stt_live`.
