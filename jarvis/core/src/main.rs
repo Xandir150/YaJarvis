@@ -30,6 +30,9 @@ mod jlog;
 mod journal;
 mod led;
 mod led_pattern;
+#[cfg(any(target_os = "android", all(test, unix)))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod led_ring;
 mod llm;
 mod mdns;
 mod gemini;
