@@ -74,6 +74,10 @@ pub struct Turn {
     pub content: String,
 }
 
+/// Текстовая модель «Claude через Tehdom»: Claude Code владельца, который работает рядом с Tehdom.
+pub const CLAUDE: &str = "claude";
+const CLAUDE_WAIT: Duration = Duration::from_secs(90);
+
 pub struct AskReply {
     pub text: String,
     pub close_dialog: bool,
@@ -108,6 +112,13 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
     let explicit = p.effective_llm_engine();
     if explicit == "local" {
         return Err("Локальный режим: текстовая модель отключена".into());
+    }
+    if explicit == CLAUDE {
+        // У Claude своя память разговора и свои инструменты: отправляем только новую фразу, без инструкций и истории Джарвиса.
+        let tools = tools.ok_or("Claude отвечает только на просьбы хозяина")?;
+        let answer = tools.claude_ask(text, CLAUDE_WAIT, false).await?;
+        let text = if answer.is_empty() { "Готово.".into() } else { answer };
+        return Ok(AskReply { text, close_dialog: false });
     }
     if !explicit.is_empty() && !matches!(explicit, "openai" | "live" | "chatgpt" | "gemini" | "grok") {
         return ask_plugin(host, explicit, p.effective_llm_model(), instructions, history, text, tools, &defs).await;
@@ -296,14 +307,14 @@ async fn run_tool(tools: &Tools, defs: &[Value], call: &Call) -> Result<String, 
     if !defs.iter().any(|def| def["name"] == call.name) {
         return Err("Модель вызвала необъявленный инструмент".into());
     }
-    let limit = if call.name == "play_music" { 35 } else { 15 };
-    Ok(match tokio::time::timeout(Duration::from_secs(limit), tools.call(&call.name, &call.arguments)).await {
+    let limit = crate::tools::tool_limit(&call.name);
+    Ok(match tokio::time::timeout(limit, tools.call(&call.name, &call.arguments)).await {
         Ok(result) => result,
         Err(_) => {
             if call.name == "play_music" {
                 tools.cancel_loading_music().await;
             }
-            format!("Инструмент не ответил за {limit} с")
+            format!("Инструмент не ответил за {} с", limit.as_secs())
         }
     })
 }

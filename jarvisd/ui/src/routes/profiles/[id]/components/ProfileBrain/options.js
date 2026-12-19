@@ -46,6 +46,8 @@ const defaultTextProviders = [
   ["", "Автовыбор (OpenAI / Gemini / Grok / ChatGPT)"],
   ["local", "Только команды (без LLM)"],
 ];
+// Claude Code владельца рядом с Tehdom: фраза уходит по подключению Home Assistant, ответ озвучивает ассистент.
+const claudeProvider = ["claude", "Claude (через Tehdom)"];
 const noneTtsProvider = ["none", "Без озвучки (только сигналы)"];
 // Встроенный голос колонки (Яндекс, по умолчанию Захар): без ключей и подключений.
 // Встроенное распознавание речи станции (то же облако Яндекса, что у Алисы): без ключей.
@@ -105,7 +107,7 @@ export function brainOptions(state, profile) {
   return {
     providers: {
       stt: providerOptions([["elevenlabs", "ElevenLabs Scribe"], ["openai", "OpenAI"]], state.stt_plugins, profile.stt_engine, { suffix: [stationSttProvider] }),
-      llm: providerOptions(textProviders, state.text_plugins, profile.llm_engine, { prefix: defaultTextProviders }),
+      llm: providerOptions(textProviders, state.text_plugins, profile.llm_engine, { prefix: defaultTextProviders, suffix: state.settings?.claude || profile.llm_engine === "claude" ? [claudeProvider] : [] }),
       tts: providerOptions([["elevenlabs", "ElevenLabs"], ["openai", "OpenAI"]], state.tts_plugins, profile.tts_engine, { suffix: [stationTtsProvider, noneTtsProvider] }),
       text: optionsWithCurrent((state.text_plugins || []).map(({ id, name }) => [id, name]),
         profile.llm_plugin, `${profile.llm_plugin} (отключён)`),
