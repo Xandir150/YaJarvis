@@ -567,18 +567,15 @@ fn is_voice_daemon(cmdline: &[u8]) -> bool {
         && args.any(jarvis_station::quasar::is_voice_role)
 }
 
-fn voice_daemon_processes() -> impl Iterator<Item = (std::path::PathBuf, bool)> {
-    std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|entry| {
-        let path = entry.path();
-        if !path.file_name().is_some_and(|name| name.to_string_lossy().bytes().all(|c| c.is_ascii_digit())) {
-            return None;
-        }
+/// Голосовые процессы Алисы: pid, каталог в /proc и признак заводской Миди (`--cucumber`).
+fn voice_daemon_processes() -> impl Iterator<Item = (u32, std::path::PathBuf, bool)> {
+    jarvis_station::procfs::processes().filter_map(|(pid, path)| {
         let cmd = std::fs::read(path.join("cmdline")).ok()?;
         if !is_voice_daemon(&cmd) {
             return None;
         }
         let factory_midi = cmd.split(|&byte| byte == 0).skip(1).any(|arg| arg == b"--cucumber");
-        Some((path, factory_midi))
+        Some((pid, path, factory_midi))
     })
 }
 
@@ -588,7 +585,7 @@ pub(crate) fn voice_daemon_running() -> bool {
 
 pub(crate) fn voice_daemon_maps() -> Vec<String> {
     voice_daemon_processes()
-        .filter_map(|(path, _)| std::fs::read_to_string(path.join("maps")).ok())
+        .filter_map(|(_, path, _)| std::fs::read_to_string(path.join("maps")).ok())
         .collect()
 }
 
@@ -609,7 +606,7 @@ fn stalled_capture_daemon(mic: &crate::audio::Mic, model_id: &str) -> Option<i32
     if fs::read_to_string("/proc/asound/card0/pcm1c/sub0/status").ok()?.trim() != "closed" {
         return None;
     }
-    voice_daemon_processes().find_map(|(path, factory_midi)| {
+    voice_daemon_processes().find_map(|(pid, path, factory_midi)| {
         let cmdline = fs::read(path.join("cmdline")).ok()?;
         if factory_midi || !fs::read_to_string(path.join("maps")).ok()?.lines()
             .any(|line| line.ends_with("/vqe_tap.so"))
@@ -618,12 +615,12 @@ fn stalled_capture_daemon(mic: &crate::audio::Mic, model_id: &str) -> Option<i32
             return None;
         }
         let status = fs::read_to_string(path.join("status")).ok()?;
-        let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"))?.trim();
+        let parent = jarvis_station::procfs::status_field(&status, "PPid")?;
         let launcher = fs::read_link(Path::new("/proc").join(parent).join("exe")).ok()?;
         if !launcher.starts_with("/system") || launcher.file_name()?.to_str()? != "quasar_launcher2" {
             return None;
         }
-        path.file_name()?.to_str()?.parse().ok()
+        i32::try_from(pid).ok()
     })
 }
 
@@ -646,7 +643,7 @@ pub fn watch_mic(mic: std::sync::Arc<crate::audio::Mic>) {
             return;
         }
         // The restart sequence below is for the current Quasar launcher.
-        if voice_daemon_processes().any(|(_, factory_midi)| factory_midi) {
+        if voice_daemon_processes().any(|(_, _, factory_midi)| factory_midi) {
             log::info!("микрофон: на заводской прошивке Миди подключение завершится после перезагрузки колонки");
             return;
         }
@@ -686,8 +683,8 @@ pub fn watch_mic(mic: std::sync::Arc<crate::audio::Mic>) {
             #[cfg(target_os = "android")]
             {
                 // Только голосовой процесс: его вернёт launcher. Перезапуск всего launcher на Android опасен.
-                for (path, _) in voice_daemon_processes() {
-                    if let Some(pid) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.parse::<i32>().ok()) {
+                for (pid, _, _) in voice_daemon_processes() {
+                    if let Ok(pid) = i32::try_from(pid) {
                         unsafe { libc::kill(pid, libc::SIGKILL) };
                     }
                 }

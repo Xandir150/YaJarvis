@@ -14,6 +14,7 @@ macro_rules! run_path {
 
 pub mod backup;
 pub mod model;
+pub mod procfs;
 pub mod quasar;
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,19 @@ pub const FAILURE: &str = "update-rust.error";
 pub const MAX_BINARY: u64 = 32 << 20;
 // Стабильный идентификатор формата для OTA-обновлений с 0.10.x — менять нельзя.
 pub const IDENTITY: &str = "yajavis-rust-1";
+/// Внешний проигрыватель PCM (моно s16le на stdin, частота аргументом) там, где нет aplay: Станция Мини 1
+/// (`station/mini1-pcm.c`) и Android (`station/android-pcm.c`, OpenSL ES). Имя файла — часть формата пакета
+/// и установленных колонок, поэтому историческое.
+pub const PCM_HELPER: &str = "mini1-pcm";
+
+/// Проигрыватель PCM рядом с данными, выше по пути (данные плагина лежат внутри каталога ядра)
+/// или в штатном каталоге установки.
+pub fn find_pcm_helper(data: &Path) -> Option<std::path::PathBuf> {
+    data.ancestors()
+        .map(|dir| dir.join(PCM_HELPER))
+        .chain([Path::new("/data/opt/jarvisd").join(PCM_HELPER)])
+        .find(|path| path.is_file())
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Image {

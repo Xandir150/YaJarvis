@@ -693,16 +693,10 @@ fn environment_section(data_dir: &Path) -> String {
     }
     let wanted = ["jarvisd", "maind", "mediad", "jarvis-vqe", "spotcmd", "aplay", "mini1-pcm", "quasar", "youtube", "plugin"];
     let mut seen = std::collections::BTreeMap::<String, usize>::new();
-    if let Ok(dir) = std::fs::read_dir("/proc") {
-        for entry in dir.flatten() {
-            let name = entry.file_name();
-            if !name.to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default().trim().to_string();
-            if wanted.iter().any(|w| comm.contains(w)) {
-                *seen.entry(comm).or_default() += 1;
-            }
+    for (_, path) in jarvis_station::procfs::processes() {
+        let comm = std::fs::read_to_string(path.join("comm")).unwrap_or_default().trim().to_string();
+        if wanted.iter().any(|w| comm.contains(w)) {
+            *seen.entry(comm).or_default() += 1;
         }
     }
     let procs: Vec<String> = seen.iter().map(|(k, v)| format!("{k}×{v}")).collect();

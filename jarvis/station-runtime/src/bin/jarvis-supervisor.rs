@@ -61,11 +61,7 @@ impl Backoff {
 }
 
 fn parse_vm_rss_kb(status: &str) -> Option<u64> {
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|num| num.parse::<u64>().ok())
+    jarvis_station::procfs::status_field(status, "VmRSS")?.parse().ok()
 }
 
 fn max_rss_kb() -> Option<u64> {

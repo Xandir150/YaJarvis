@@ -222,7 +222,8 @@ const LIVE_LAG_OK: f64 = 0.2;
 pub struct Player {
     cur: Mutex<Option<Playing>>,
     generation: AtomicU64,
-    mini1_pcm: Option<PathBuf>,
+    /// Свой проигрыватель вместо aplay (Мини 1, Android), см. [`jarvis_station::PCM_HELPER`].
+    pcm_helper: Option<PathBuf>,
     /// 0..100, читается на каждом куске.
     pub volume: Box<dyn Fn() -> i64 + Send + Sync>,
     /// Поправка к громкости голоса от громкости самой колонки (1 — без поправки).
@@ -231,9 +232,9 @@ pub struct Player {
 
 impl Player {
     pub fn new(data: &Path, volume: Box<dyn Fn() -> i64 + Send + Sync>, trim: Box<dyn Fn() -> f64 + Send + Sync>) -> Arc<Player> {
-        let helper = data.join("mini1-pcm");
-        let mini1_pcm = helper.is_file().then_some(helper);
-        Arc::new(Player { cur: Mutex::default(), generation: AtomicU64::new(0), mini1_pcm, volume, trim })
+        let helper = data.join(jarvis_station::PCM_HELPER);
+        let pcm_helper = helper.is_file().then_some(helper);
+        Arc::new(Player { cur: Mutex::default(), generation: AtomicU64::new(0), pcm_helper, volume, trim })
     }
 
     pub fn playing(&self) -> bool {
@@ -245,13 +246,13 @@ impl Player {
         self.stop(true);
         let generation = self.generation.load(Ordering::Acquire);
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
-        let bypass = if self.mini1_pcm.is_none() {
+        let bypass = if self.pcm_helper.is_none() {
             crate::speakervol::duck_before_voice();
             crate::speakervol::duck_gain().zip(crate::speakervol::bypass_pcm())
         } else {
             None
         };
-        let mut cmd = if let Some(helper) = &self.mini1_pcm {
+        let mut cmd = if let Some(helper) = &self.pcm_helper {
             let mut cmd = Command::new(helper);
             cmd.env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs").arg(out.to_string());
             cmd
