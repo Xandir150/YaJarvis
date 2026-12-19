@@ -953,6 +953,9 @@ impl Drop for SayLedGuard<'_> {
     }
 }
 
+/// Сколько готовой речи держим в очереди проигрывателя.
+const SAY_AHEAD: Duration = Duration::from_secs(5);
+
 struct SayRxOpts {
     limit: Duration,
     retry_after: Duration,
@@ -4711,6 +4714,7 @@ impl Engine {
         let mut recorded = Vec::<i16>::new();
         let mut record_overflow = false;
         let max_record = sess.rate().saturating_mul(opts.max_record_secs.max(1));
+        let mut paced = Duration::ZERO; // ждали проигрыватель: это не задержка голоса
         while quiet_since.elapsed() < opts.silence_done || !heard {
             if self.speech_epoch.load(Ordering::SeqCst) != epoch {
                 if started {
@@ -4718,7 +4722,7 @@ impl Engine {
                 }
                 return Err(INTERRUPTED.into());
             }
-            if t0.elapsed() > opts.limit {
+            if t0.elapsed().saturating_sub(paced) > opts.limit {
                 if started {
                     self.player.stop(true);
                 }
@@ -4732,7 +4736,7 @@ impl Engine {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
                     if started {
-                        self.player.finish(Duration::from_secs(3));
+                        self.player.drain(Duration::from_secs(3));
                     }
                     return if heard { Ok(recorded) } else { Err("голос не прозвучал".into()) };
                 }
@@ -4762,6 +4766,14 @@ impl Engine {
                             record_overflow = true;
                         }
                     }
+                    // очередь проигрывателя не бесконечна: не влезшее в неё пропало бы из середины фразы
+                    let full_at = Instant::now();
+                    while self.player.queued() > SAY_AHEAD && self.speech_epoch.load(Ordering::SeqCst) == epoch {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let waited = full_at.elapsed();
+                    paced += waited;
+                    quiet_since += waited;
                     if self.player.write(&pcm).is_err() && !self.player.playing() {
                         return Err(INTERRUPTED.into());
                     }
@@ -4773,7 +4785,7 @@ impl Engine {
                 }
             }
         }
-        self.player.finish(Duration::from_secs(3));
+        self.player.drain(Duration::from_secs(3));
         Ok(recorded)
     }
 

@@ -382,6 +382,19 @@ impl Player {
         self.write(pcm)
     }
 
+    /// Сколько отданного звука ещё ждёт своей очереди.
+    pub fn queued(&self) -> Duration {
+        self.cur.lock().unwrap().as_ref().map_or(Duration::ZERO, |p| {
+            Duration::from_secs_f64(p.queued.load(Ordering::Relaxed) as f64 / p.out_bps as f64)
+        })
+    }
+
+    /// Доиграть всё до конца, сколько бы ни накопилось. Синтез отдаёт фразу быстрее, чем она звучит, и постоянный срок
+    /// [`Player::finish`] обрывал длинные. «Стоп» и кнопка прерывают как обычно; `margin` — на зависший вывод.
+    pub fn drain(&self, margin: Duration) {
+        self.finish(self.queued() + margin);
+    }
+
     /// Доиграть то, что уже отдано, и закрыть.
     pub fn finish(&self, timeout: Duration) {
         if let Err(e) = self.finish_checked(timeout)
@@ -641,6 +654,30 @@ mod tests {
                 assert!(result.unwrap_err().to_string().contains("exit status: 1"));
             }
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drain_waits_for_all_queued_speech() {
+        use std::{fs, os::unix::fs::PermissionsExt, time::{Duration, Instant}};
+        let dir = std::env::temp_dir().join(format!("jarvis-drain-{}", crate::settings::rand_hex(6)));
+        fs::create_dir(&dir).unwrap();
+        let (helper, played) = (dir.join("mini1-pcm"), dir.join("played"));
+        // играет медленно: кусок в 9600 байт (0,1 с при 48 кГц) каждые 0,1 с
+        let script = format!("#!/bin/sh\nwhile [ \"$(head -c 9600 | tee -a '{}' | wc -c)\" -gt 0 ]; do sleep 0.1; done\n", played.display());
+        fs::write(&helper, script).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let player = super::Player::new(&dir, Box::new(|| 50), Box::new(|| 1.0));
+        player.start(48000).unwrap();
+        for _ in 0..20 {
+            player.write(&[1000; 4800]).unwrap();
+        }
+        assert!(player.queued() > Duration::from_secs(1), "{:?}", player.queued());
+        let started = Instant::now();
+        player.drain(Duration::from_secs(1));
+        assert!(started.elapsed() > Duration::from_millis(1500), "{:?}", started.elapsed());
+        assert_eq!(fs::metadata(&played).unwrap().len(), 20 * 9600, "фраза доиграна целиком");
         fs::remove_dir_all(dir).unwrap();
     }
 
