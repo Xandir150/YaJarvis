@@ -594,9 +594,7 @@ impl HomeAssistant {
     }
 
     pub async fn request(&self, p: Value) -> Result<Value, String> {
-        // Claude думает дольше, чем отвечают устройства; свой предел у него внутри
-        let limit = if p["op"] == "claude_ask" { 120 } else { 25 };
-        tokio::time::timeout(Duration::from_secs(limit), self.handle(p))
+        tokio::time::timeout(Duration::from_secs(25), self.handle(p))
             .await
             .map_err(|_| "Home Assistant не ответил вовремя".to_string())?
     }
@@ -779,8 +777,6 @@ impl HomeAssistant {
                 Ok(voice.wait().await)
             }
             "voice_result" => c.ws.voice.answer(args),
-            "claude_ready" => Ok(c.ws.voice.claude_ready().await.into()),
-            "claude_ask" => c.ws.voice.claude_ask(args).await,
             "automations" => c.list_automations(args["local_only"] == true).await,
             "save_automation" => c.save_automation(args).await,
             "delete_automation" => c.delete_automation(text).await,

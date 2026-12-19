@@ -902,17 +902,6 @@ async fn live_ws_sync_populates_areas_and_fast_aliases() {
                                 if v["type"] == "subscribe_events" && v["event_type"] == "tehdom_voice" {
                                     subscribed.store(true, std::sync::atomic::Ordering::SeqCst);
                                 }
-                                if v["type"] == "tehdom/claude_status" || v["type"] == "tehdom/claude_ask" {
-                                    let ok = |result: Value| json!({"id": id, "type": "result", "success": true, "result": result});
-                                    let reply = match (v["text"].as_str(), v["reply"].as_str()) {
-                                        (None, _) => ok(json!({"available": true, "signed_in": true, "home_connected": true})),
-                                        (Some("выключи свет"), Some("result")) => ok(json!({"text": format!("{}: готово", v["session"].as_str().unwrap())})),
-                                        (Some("выключи свет"), Some("speak")) => ok(json!({"accepted": true})),
-                                        _ => json!({"id": id, "type": "result", "success": false, "error": {"code": "busy"}}),
-                                    };
-                                    ws.send(Message::Text(reply.to_string().into())).await.unwrap();
-                                    continue;
-                                }
                                 if v["type"] == "tehdom/voice_result" {
                                     let _ = results_tx.send(v.clone());
                                 }
@@ -1014,15 +1003,6 @@ async fn live_ws_sync_populates_areas_and_fast_aliases() {
     let bad = json!({"request_id":"r1","status":"maybe"});
     assert!(ha.request(json!({"op":"voice_result","config":cfg,"args":bad})).await.is_err());
     assert!(subscribed.load(std::sync::atomic::Ordering::SeqCst), "без явной подписки Tehdom не считает нас колонкой");
-
-    // Claude: готовность, ответ текстом, просьба в фоне и отказ
-    let claude = |args: Value| ha.request(json!({"op":"claude_ask","config":cfg,"args":args}));
-    assert_eq!(ha.request(json!({"op":"claude_ready","config":cfg})).await.unwrap(), true);
-    assert_eq!(claude(json!({"text":" выключи свет ","session":"Jarvis-П1","timeout_seconds":60})).await.unwrap(), "jarvis-1: готово");
-    assert_eq!(claude(json!({"text":"выключи свет","background":true})).await.unwrap(), "");
-    let refused = claude(json!({"text":"откажи"})).await.unwrap_err();
-    assert!(refused.contains("занят"), "{refused}");
-    assert!(claude(json!({"text":"  "})).await.is_err());
 
     // очередь не растёт без предела, лишним сразу «занято»; просроченное ядро не получает
     for n in 0..6 {

@@ -139,7 +139,7 @@
               {@render options(providers.llm)}
             </select>
           </div>
-          {#if !usesOpenAiModel(profile.llm_engine) && !["local", "claude"].includes(profile.llm_engine)}
+          {#if !usesOpenAiModel(profile.llm_engine) && profile.llm_engine !== "local"}
             <div class="f" id="p-llm-custom-box">
               <label for="p-llm-model-custom">Модель (необязательно)</label>
               <input id="p-llm-model-custom" type="text" maxlength="160" bind:value={draft.customLlm} oninput={onchange}
@@ -147,9 +147,6 @@
             </div>
           {/if}
         </div>
-        {#if profile.llm_engine === "claude"}
-          <p class="note" id="p-llm-claude-note">Отвечает ваш Claude Code, который работает рядом с Tehdom: он помнит свой разговор с этим ассистентом и сам управляет домом. Ответ обычно дольше, чем у других моделей. Войти в Claude можно в Tehdom, на странице «Ассистенты».</p>
-        {/if}
         {#if profile.llm_engine === "local"}
           <p class="note">Локальный режим без LLM: срабатывают умный дом, локальные таймеры, громкость, Bluetooth и локальные плагины. Нераспознанные фразы в облачную модель не отправляются.</p>
         {/if}
@@ -252,7 +249,7 @@
         <button class="btn" id="p-el-refresh" type="button" onclick={onrefreshvoices}>Обновить голоса ElevenLabs</button>
       </div>
     {/if}
-    {#if !(classic && ["local", "claude"].includes(profile.llm_engine))}
+    {#if !(classic && profile.llm_engine === "local")}
       <div class="stack">
         <label class="sw">
           <input type="checkbox" id="p-web" checked={profile.web_search} onchange={(e) => onedit({ web_search: e.currentTarget.checked })}>

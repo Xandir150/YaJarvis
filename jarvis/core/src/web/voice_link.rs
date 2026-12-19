@@ -8,8 +8,6 @@ use std::time::Duration;
 
 /// Дольше не ждём конца фразы: Tehdom достаточно знать, что она в очереди.
 const SAY_WAIT: Duration = Duration::from_secs(12);
-/// Как часто узнавать, готов ли Claude: вход в него выполняют и теряют в Tehdom.
-const CLAUDE_CHECK: Duration = Duration::from_secs(120);
 /// Сколько фраза ждёт конца разговора с Джарвисом.
 const TALK_WAIT: Duration = Duration::from_secs(120);
 /// Запас, чтобы ответ успел дойти, пока Tehdom его ждёт.
@@ -18,17 +16,10 @@ const REPLY_MARGIN: f64 = 1.0;
 pub fn spawn(app: &App) {
     let weak = std::sync::Arc::downgrade(app);
     app.engine.rt.spawn(async move {
-        let mut checked = None;
         loop {
             let Some(app) = weak.upgrade() else { return };
             let tools = app.engine.tools.clone();
             drop(app);
-            if checked.is_none_or(|at: std::time::Instant| at.elapsed() > CLAUDE_CHECK) {
-                checked = Some(std::time::Instant::now());
-                // отдельно, чтобы проверка не задерживала просьбы «сказать» и «спросить»
-                let tools = tools.clone();
-                tokio::spawn(async move { tools.refresh_claude().await });
-            }
             let Ok(requests) = tools.ha_voice_wait().await else {
                 // не подключён, перезапускается или плагин старше ядра
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -75,7 +66,7 @@ async fn run(app: &App, request: &Value) -> Value {
         Some("say") => {
             args["wait"] = true.into();
             let Ok(req) = serde_json::from_value(args) else { return failed("Неверная просьба") };
-            // идёт разговор — фраза ждёт своей очереди: иначе ответ Claude, пришедший чуть раньше, пропал бы
+            // идёт разговор — фраза ждёт своей очереди, а не пропадает
             let app = app.clone();
             let job = tokio::spawn(async move {
                 let until = tokio::time::Instant::now() + TALK_WAIT;
@@ -157,31 +148,6 @@ mod tests {
         assert_eq!(ask_result((ok, json!({"ok": true, "answered": false, "skipped": "night_mode"}))), json!({"status": "night"}));
         let muted = json!({"ok": false, "mic": false, "error": "Микрофон колонки выключен"});
         assert_eq!(ask_result((ok, muted)), json!({"status": "error", "error": "Микрофон колонки выключен"}));
-    }
-
-    #[tokio::test]
-    async fn claude_brain_needs_tehdom_and_its_tool_appears_only_when_ready() {
-        let (app, dir) = ha_bridge::tests::test_app();
-        let tools = &app.engine.tools;
-        let has_tool = async || tools.definitions().await.iter().any(|d| d["name"] == "ask_claude");
-        tools.refresh_claude().await;
-        assert!(!has_tool().await, "без Tehdom инструмента нет");
-        tools.claude_ready.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(has_tool().await);
-        assert!(tools.call("ask_claude", r#"{"request":"выключи свет"}"#).await.contains("Tehdom"), "отказ словами, а не «принял»");
-
-        let profile = crate::settings::Profile {
-            mode: "classic".into(),
-            engine: "classic".into(),
-            llm_engine: "claude".into(),
-            backend_model: "gpt-6-luna".into(),
-            ..Default::default()
-        };
-        assert_eq!(profile.effective_llm_model(), "claude");
-        let s = app.store.get();
-        assert!(crate::engine::llm_missing(&app.engine.host, &s, &profile).contains("Tehdom"));
-        assert!(crate::llm::ask(&app.engine.host, &s, &profile, "", "выключи свет", tools, vec![]).await.is_err());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

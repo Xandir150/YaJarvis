@@ -307,7 +307,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
                      "language": s.language, "night": night, "night_now": s.is_night(), "radio": !s.radio_off,
                      "standalone_no_alice": s.standalone_no_alice, "native_timers": s.native_timers,
                      "alarm_button_only": s.alarm_button_only,
-                     "offline_home_commands": s.offline_home_commands, "claude": app.engine.tools.claude_ready.load(std::sync::atomic::Ordering::Relaxed), "standalone_clock": s.standalone_clock,
+                     "offline_home_commands": s.offline_home_commands, "standalone_clock": s.standalone_clock,
                      "bio_enabled": s.bio_enabled, "gemini_voice_likes": &s.gemini_voice_likes, "counteractivation_enabled": s.counteractivation_enabled,
                      "onboarded": s.onboarded, "plugins_warned": s.plugins_warned},
         "standalone": {"vqe_socket": vqe_active, "alice_running": !vqe_active,

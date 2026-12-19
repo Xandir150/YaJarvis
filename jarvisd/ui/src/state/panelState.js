@@ -161,7 +161,6 @@ export const engineName = (p) => {
     const tts = p.tts_engine || (p.engine === "openai" ? "openai" : "elevenlabs");
     if (!sttReady(stt) || !ttsReady(tts)) return "Плагин пайплайна выключен";
     if (p.llm_engine === "local") return tts === "none" ? "Локальный · без озвучки" : "Локальный (без LLM)";
-    if (p.llm_engine === "claude") return "Claude через Tehdom";
     if (tts === "none") return "Пайплайн · без озвучки";
     if (stt === "station" && tts === "station") return "Пайплайн · голос и слух станции";
     if (tts === "station") return "Пайплайн · голос станции";

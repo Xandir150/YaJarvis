@@ -28,15 +28,6 @@ pub struct ActiveWake {
 
 pub type StopIntentVerifier = Arc<dyn Fn(String) -> crate::plugins::BoxFut<Result<bool, String>> + Send + Sync>;
 
-/// Сколько модель ждёт ответ инструмента.
-pub fn tool_limit(name: &str) -> Duration {
-    Duration::from_secs(match name {
-        "play_music" => 35,
-        "ask_claude" => 50,
-        _ => 15,
-    })
-}
-
 #[derive(Clone)]
 pub struct VoiceSessionContext {
     pub close_after_reply: Arc<dyn Fn() + Send + Sync>,
@@ -81,8 +72,6 @@ pub struct Tools {
     pub set_default_alarm_music: Option<Arc<dyn Fn() -> crate::plugins::BoxFut<String> + Send + Sync>>,
     session_ctx: Arc<Mutex<Option<VoiceSessionContext>>>,
     last_stop_denied: Arc<Mutex<Option<(i64, String)>>>,
-    /// Tehdom на связи и готов передавать просьбы Claude (обновляет `web::voice_link`).
-    pub claude_ready: std::sync::atomic::AtomicBool,
 }
 
 const DAYS: [&str; 7] = ["воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота"];
@@ -322,7 +311,6 @@ impl Tools {
             set_default_alarm_music: None,
             session_ctx: Arc::default(),
             last_stop_denied: Arc::default(),
-            claude_ready: Default::default(),
         }
     }
 
@@ -590,25 +578,6 @@ impl Tools {
         Ok(got.as_array().cloned().unwrap_or_default())
     }
 
-    pub async fn refresh_claude(&self) {
-        let ready = self.ready("homeassistant")
-            && self.vendor("homeassistant", "claude_ready", Value::Null, Duration::from_secs(8)).await.is_ok_and(|v| v == true);
-        if self.claude_ready.swap(ready, std::sync::atomic::Ordering::Relaxed) != ready {
-            log::info!("Claude через Tehdom: {}", if ready { "на связи" } else { "недоступен" });
-        }
-    }
-
-    /// Просьба Claude Code владельца через Tehdom, `Ok` — его ответ. У каждого ассистента свой разговор с ним.
-    /// `background` — не ждать: ответ пуст, Tehdom скажет его через колонку, когда он будет готов.
-    pub async fn claude_ask(&self, text: &str, wait: Duration, background: bool) -> Result<String, String> {
-        if !self.ready("homeassistant") {
-            return Err("Подключите Tehdom в «Подключениях»: Home Assistant.".into());
-        }
-        let session = format!("jarvis-{}", self.store.get().active_profile().id);
-        let args = json!({"text": text, "session": session, "timeout_seconds": wait.as_secs(), "background": background});
-        self.vendor("homeassistant", "claude_ask", args, wait + Duration::from_secs(5)).await.map(|v| as_str(&v))
-    }
-
     pub async fn ha_voice_result(&self, result: Value) -> Result<(), String> {
         self.vendor("homeassistant", "voice_result", result, Duration::from_secs(4)).await.map(|_| ())
     }
@@ -835,9 +804,6 @@ impl Tools {
         if self.has_active_wake_review() {
             defs.push(def("review_current_wake"));
         }
-        if self.claude_ready.load(std::sync::atomic::Ordering::Relaxed) {
-            defs.push(def("ask_claude"));
-        }
         if self.has_voice_session() {
             defs.push(def("end_conversation"));
         }
@@ -858,16 +824,6 @@ impl Tools {
                 Ok(Ok(())) => format!("Громкость колонки {level} из 10."),
                 Ok(Err(err)) => format!("Не удалось изменить громкость: {err}"),
                 Err(_) => "Не удалось изменить громкость.".into(),
-            };
-        }
-        if name == "ask_claude" {
-            let background = a["background"] == true;
-            let wait = tool_limit(name) - Duration::from_secs(6);
-            return match self.claude_ask(a["request"].as_str().unwrap_or(""), wait, background).await {
-                Ok(_) if background => "Клод принял задачу. Когда закончит, колонка сама скажет его ответ. Скажи одной короткой фразой, что передал.".into(),
-                Ok(answer) if answer.is_empty() => "Клод выполнил просьбу и ничего не добавил.".into(),
-                Ok(answer) => format!("Ответ Клода: {answer}"),
-                Err(e) => e,
             };
         }
         let field = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -1449,7 +1405,7 @@ mod tests {
 
     #[test]
     fn defs_load() {
-        for n in ["ask_claude", "home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "switch_profile", "review_current_wake", "end_conversation", "schedule", "bluetooth"] {
+        for n in ["home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "switch_profile", "review_current_wake", "end_conversation", "schedule", "bluetooth"] {
             assert_eq!(super::def(n)["name"], n, "{n}");
         }
     }

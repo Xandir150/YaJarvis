@@ -1,6 +1,6 @@
 import { isClassicProfile, profileWakeWords, voiceEnabled } from "#state/panelState.js";
 
-export const builtInLlm = ["", "openai", "chatgpt", "gemini", "grok", "local", "claude"];
+export const builtInLlm = ["", "openai", "chatgpt", "gemini", "grok", "local"];
 export const usesOpenAiModel = (engine) => ["", "openai", "chatgpt"].includes(engine);
 
 export function createProfile(base, state) {
@@ -59,7 +59,7 @@ export function profilePayload(profile, models) {
     if (usesOpenAiModel(profile.llm_engine)) {
       payload.llm_model = payload.backend_model = models.backend;
     } else {
-      payload.llm_model = ["local", "claude"].includes(profile.llm_engine) ? "" : models.customLlm;
+      payload.llm_model = profile.llm_engine === "local" ? "" : models.customLlm;
     }
     if (profile.tts_engine === "none") payload.voice = payload.tts_voice = "";
     else if (profile.tts_engine === "openai") payload.voice = payload.tts_voice = profile.tts_voice || "alloy";

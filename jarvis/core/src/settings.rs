@@ -252,9 +252,7 @@ impl Profile {
     }
 
     pub fn effective_llm_model(&self) -> &str {
-        if self.effective_llm_engine() == crate::llm::CLAUDE {
-            crate::llm::CLAUDE // модель выбирает сам Claude Code
-        } else if !self.llm_model.is_empty() {
+        if !self.llm_model.is_empty() {
             &self.llm_model
         } else {
             &self.backend_model

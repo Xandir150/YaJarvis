@@ -1035,13 +1035,6 @@ pub fn llm_missing(host: &Host, s: &Settings, p: &Profile) -> String {
     }
     match p.effective_llm_engine() {
         "local" => String::new(),
-        crate::llm::CLAUDE => {
-            if host.provider("homeassistant").is_ok() && s.home_connected("homeassistant") {
-                String::new()
-            } else {
-                "Подключите Tehdom в «Подключениях»: Home Assistant".into()
-            }
-        }
         "" => {
             let any = (host.provider("openai").is_ok() && !s.openai_key.is_empty())
                 || (host.provider("gemini").is_ok() && (!s.gemini_key.is_empty() || !s.gemini_keys.is_empty()))

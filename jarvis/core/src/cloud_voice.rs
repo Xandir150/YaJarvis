@@ -1004,13 +1004,13 @@ impl Voice {
                             let name = call["name"].as_str().unwrap_or("").to_owned();
                             let arguments = call["arguments"].as_str().map(str::to_string).unwrap_or_else(|| call["args"].to_string());
                             log::info!("{id}: модель вызвала инструмент {name} {}", arguments.chars().take(160).collect::<String>());
-                            let limit = crate::tools::tool_limit(&name);
+                            let limit = if name == "play_music" { 35 } else { 15 };
                             let music = declared && name == "play_music";
                             if music {
                                 music_loading.fetch_add(1, Ordering::SeqCst);
                             }
                             let result = if declared {
-                                match tokio::time::timeout(limit, tools.call(&name, &arguments)).await {
+                                match tokio::time::timeout(Duration::from_secs(limit), tools.call(&name, &arguments)).await {
                                     Ok(result) => result,
                                     Err(_) => {
                                         if name == "play_music" {

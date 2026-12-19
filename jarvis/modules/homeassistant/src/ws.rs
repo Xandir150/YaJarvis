@@ -301,7 +301,7 @@ async fn run_loop(
     http: reqwest::Client,
     state: Arc<RwLock<LiveState>>,
     voice: Arc<voice::Voice>,
-    mut voice_out: tokio::sync::mpsc::Receiver<voice::Command>,
+    mut voice_out: tokio::sync::mpsc::Receiver<Value>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let delays = [2u64, 5, 10, 20, 30];
@@ -346,7 +346,7 @@ async fn sync_once(
     http: &reqwest::Client,
     state: &Arc<RwLock<LiveState>>,
     voice: &voice::Voice,
-    voice_out: &mut tokio::sync::mpsc::Receiver<voice::Command>,
+    voice_out: &mut tokio::sync::mpsc::Receiver<Value>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> SyncOutcome {
     let Ok(base) = validate_url(&cfg.url) else {
@@ -431,7 +431,6 @@ async fn sync_once(
     }
 
     let mut next_id = 11u64;
-    let mut replies: BTreeMap<u64, tokio::sync::oneshot::Sender<Value>> = BTreeMap::new();
     let mut got_states = false;
     let mut sub_ok = false;
     let mut was_ready = false;
@@ -456,12 +455,8 @@ async fn sync_once(
                     awaiting_pong = Some(tokio::time::Instant::now() + Duration::from_secs(10));
                 }
             }
-            Some(voice::Command { mut msg, reply }) = voice_out.recv() => {
+            Some(mut msg) = voice_out.recv() => {
                 msg["id"] = next_id.into();
-                if let Some(reply) = reply {
-                    replies.retain(|_, waiting| !waiting.is_closed());
-                    replies.insert(next_id, reply);
-                }
                 next_id += 1;
                 if send_json(&mut ws, msg).await.is_err() {
                     break;
@@ -481,10 +476,6 @@ async fn sync_once(
                 let msg_type = v["type"].as_str().unwrap_or("");
                 if msg_type == "result" {
                     let id = v["id"].as_u64().unwrap_or(0);
-                    if let Some(reply) = replies.remove(&id) {
-                        let _ = reply.send(v);
-                        continue;
-                    }
                     if id == 10 {
                         // журнал ядра: иначе не понять, почему Tehdom не видит колонку
                         match v["error"]["code"].as_str().filter(|_| v["success"] != true) {
