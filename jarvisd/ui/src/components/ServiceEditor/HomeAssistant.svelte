@@ -519,12 +519,12 @@
     <div class="st-h"><b>2. Vosk-сервер в домашней сети</b>{#if vosk?.ok}<span class="ok-tag">на связи · {vosk.url}</span>{/if}</div>
     {#if vosk?.installed && !vosk.ok}
       <p class="note">Колонке Vosk не по силам (мало памяти), поэтому он работает на компьютере с Home Assistant или любом другом дома. Джарвис найдёт его сам.{#if vosk.error} <span class="ha-error">{vosk.error}</span>{/if}</p>
-      <div class="opt">
+      <div class="way">
         <b>Home Assistant OS</b>
         <span class="note">Добавьте репозиторий, установите «Jarvis Vosk» и нажмите «Запустить».</span>
         <div class="row"><a class="btn" href={ADDON_LINK} target="_blank" rel="noopener">Добавить в Home Assistant</a></div>
       </div>
-      <div class="opt">
+      <div class="way">
         <b>Docker</b>
         <span class="note">Одна команда на компьютере с Docker:</span>
         <code class="cmd">{DOCKER_CMD}</code>
@@ -647,7 +647,7 @@
   .steps > li.done { border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); }
   .st-h { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .ok-tag { font-size: 12px; padding: 1px 8px; border-radius: 999px; background: var(--ok-soft); color: var(--ok); overflow-wrap: anywhere; }
-  .opt { display: grid; gap: 6px; padding: 12px; border-radius: 12px; background: var(--raise); }
+  .way { display: grid; gap: 6px; padding: 12px; border-radius: 12px; background: var(--raise); }
   .cmd { display: block; font: 12px/18px var(--mono); padding: 8px 10px; border-radius: 8px; background: var(--bg0); overflow-wrap: anywhere; user-select: all; }
   .trig-list { display: grid; gap: 8px; }
   .trig { display: grid; gap: 8px; padding: 14px 16px; }
