@@ -875,6 +875,9 @@ async fn supports_search_get_state_history_template_call_service_climate_lock_an
 async fn live_ws_sync_populates_areas_and_fast_aliases() {
     let (tx, _rx) = tokio::sync::broadcast::channel::<String>(16);
     let tx_ws = tx.clone();
+    let (results_tx, mut results) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let subscribed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let subscribed_ws = subscribed.clone();
     let app = Router::new()
         .route("/api/states", get(|| async {
             Json(json!([{"entity_id": "light.desk", "state": "on", "attributes": {"friendly_name": "Подсветка"}}]))
@@ -884,6 +887,7 @@ async fn live_ws_sync_populates_areas_and_fast_aliases() {
         }))
         .route("/api/websocket", get(move |upgrade: WebSocketUpgrade| {
             let mut rx = tx_ws.subscribe();
+            let (results_tx, subscribed) = (results_tx.clone(), subscribed_ws.clone());
             async move {
                 upgrade.on_upgrade(move |mut ws: WebSocket| async move {
                     ws.send(Message::Text(json!({"type": "auth_required"}).to_string().into())).await.unwrap();
@@ -895,6 +899,12 @@ async fn live_ws_sync_populates_areas_and_fast_aliases() {
                                 let Some(Ok(Message::Text(txt))) = msg else { break };
                                 let v: Value = serde_json::from_str(&txt).unwrap();
                                 let id = v["id"].clone();
+                                if v["type"] == "subscribe_events" && v["event_type"] == "tehdom_voice" {
+                                    subscribed.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                if v["type"] == "tehdom/voice_result" {
+                                    let _ = results_tx.send(v.clone());
+                                }
                                 let reply = match v["type"].as_str().unwrap_or("") {
                                     "config/entity_registry/list" => json!([
                                         {"entity_id": "light.desk", "area_id": "zal"}
@@ -974,6 +984,39 @@ async fn live_ws_sync_populates_areas_and_fast_aliases() {
     let sounds = ha.request(json!({"op":"sounds","config":cfg,"args":target})).await.unwrap();
     assert_eq!(sounds, json!([{"target":target,"sound":"on","volume":40}]));
     assert_eq!(ha.request(json!({"op":"sounds","config":cfg,"args":target})).await.unwrap(), json!([]));
+
+    // Голосовая просьба Tehdom: ждущее ядро получает её сразу, ответ уходит тем же подключением
+    let waiting = ha.request(json!({"op":"voice_wait","config":cfg}));
+    let asked = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = tx.send(json!({"type":"event","event":{"event_type":"tehdom_voice","data":{
+            "request_id":"r1","action":"ask","text":"Делаем?","listen_seconds":20,"timeout_seconds":60
+        }}}).to_string());
+    };
+    let (got, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(waiting, asked) }).await.unwrap();
+    assert_eq!(got.unwrap()[0]["request_id"], "r1");
+    let answer = json!({"request_id":"r1","status":"answered","answer":"Да."});
+    ha.request(json!({"op":"voice_result","config":cfg,"args":answer})).await.unwrap();
+    let sent = tokio::time::timeout(Duration::from_secs(5), results.recv()).await.unwrap().unwrap();
+    assert!(sent["id"].as_u64().unwrap() > 10, "{sent}");
+    assert_eq!((sent["request_id"].as_str(), sent["status"].as_str(), sent["answer"].as_str()), (Some("r1"), Some("answered"), Some("Да.")));
+    let bad = json!({"request_id":"r1","status":"maybe"});
+    assert!(ha.request(json!({"op":"voice_result","config":cfg,"args":bad})).await.is_err());
+    assert!(subscribed.load(std::sync::atomic::Ordering::SeqCst), "без явной подписки Tehdom не считает нас колонкой");
+
+    // очередь не растёт без предела, лишним сразу «занято»; просроченное ядро не получает
+    for n in 0..6 {
+        let _ = tx.send(json!({"type":"event","event":{"event_type":"tehdom_voice","data":{
+            "request_id":format!("q{n}"),"action":"say","text":"х","timeout_seconds": if n == 0 { 0 } else { 20 }
+        }}}).to_string());
+    }
+    for n in [4, 5] {
+        let busy = tokio::time::timeout(Duration::from_secs(5), results.recv()).await.unwrap().unwrap();
+        assert_eq!((busy["request_id"].as_str(), busy["status"].as_str()), (Some(format!("q{n}").as_str()), Some("busy")));
+    }
+    let got = ha.request(json!({"op":"voice_wait","config":cfg})).await.unwrap();
+    let ids: Vec<_> = got.as_array().unwrap().iter().map(|r| r["request_id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(ids, ["q1", "q2", "q3"]);
 
     // Context groups under [Зал]
     let ctx = ha.request(json!({"op": "context", "config": cfg})).await.unwrap();

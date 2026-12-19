@@ -112,6 +112,7 @@ impl LiveState {
 
 pub(crate) struct WsHandle {
     pub state: Arc<RwLock<LiveState>>,
+    pub voice: Arc<voice::Voice>,
     shutdown: watch::Sender<bool>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -119,6 +120,7 @@ pub(crate) struct WsHandle {
 impl Drop for WsHandle {
     fn drop(&mut self) {
         let _ = self.shutdown.send(true);
+        self.voice.close();
         if let Some(handle) = self.task.lock().unwrap().take() {
             handle.abort();
         }
@@ -127,11 +129,13 @@ impl Drop for WsHandle {
 
 fn build_handle(
     state: Arc<RwLock<LiveState>>,
+    voice: Arc<voice::Voice>,
     shutdown: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
 ) -> Arc<WsHandle> {
     Arc::new(WsHandle {
         state,
+        voice,
         shutdown,
         task: Mutex::new(task),
     })
@@ -140,19 +144,20 @@ fn build_handle(
 pub(crate) fn spawn_idle() -> Arc<WsHandle> {
     let state = Arc::new(RwLock::new(LiveState::default()));
     let (shutdown, _rx) = watch::channel(false);
-    build_handle(state, shutdown, None)
+    build_handle(state, voice::Voice::new().0, shutdown, None)
 }
 
 pub(crate) fn spawn(cfg: Config, http: reqwest::Client) -> Arc<WsHandle> {
     let state = Arc::new(RwLock::new(LiveState::default()));
     let (shutdown, rx) = watch::channel(false);
+    let (voice, voice_out) = voice::Voice::new();
     let task = if cfg.ready() && tokio::runtime::Handle::try_current().is_ok() {
         let st = state.clone();
-        Some(tokio::spawn(run_loop(cfg, http, st, rx)))
+        Some(tokio::spawn(run_loop(cfg, http, st, voice.clone(), voice_out, rx)))
     } else {
         None
     };
-    build_handle(state, shutdown, task)
+    build_handle(state, voice, shutdown, task)
 }
 
 fn compact_entity(mut e: Entity) -> Entity {
@@ -295,6 +300,8 @@ async fn run_loop(
     cfg: Config,
     http: reqwest::Client,
     state: Arc<RwLock<LiveState>>,
+    voice: Arc<voice::Voice>,
+    mut voice_out: tokio::sync::mpsc::Receiver<Value>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let delays = [2u64, 5, 10, 20, 30];
@@ -303,7 +310,8 @@ async fn run_loop(
         if *shutdown.borrow() {
             break;
         }
-        let outcome = sync_once(&cfg, &http, &state, &mut shutdown).await;
+        let outcome = sync_once(&cfg, &http, &state, &voice, &mut voice_out, &mut shutdown).await;
+        voice.reset();
         {
             let mut st = state.write().unwrap();
             st.connected = false;
@@ -337,6 +345,8 @@ async fn sync_once(
     cfg: &Config,
     http: &reqwest::Client,
     state: &Arc<RwLock<LiveState>>,
+    voice: &voice::Voice,
+    voice_out: &mut tokio::sync::mpsc::Receiver<Value>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> SyncOutcome {
     let Ok(base) = validate_url(&cfg.url) else {
@@ -392,7 +402,10 @@ async fn sync_once(
         (7, "subscribe_events", json!({"event_type": "entity_registry_updated"})),
         (8, "subscribe_events", json!({"event_type": "device_registry_updated"})),
         (9, "subscribe_events", json!({"event_type": "yajarvis_sound"})),
+        (10, "subscribe_events", json!({"event_type": voice::EVENT})),
     ];
+    // ответы на просьбы прошлого подключения новому не нужны
+    while voice_out.try_recv().is_ok() {}
     for (id, kind, extra) in initial {
         let mut msg = json!({"id": id, "type": kind});
         if let Some(obj) = extra.as_object() {
@@ -417,7 +430,7 @@ async fn sync_once(
         });
     }
 
-    let mut next_id = 10u64;
+    let mut next_id = 11u64;
     let mut got_states = false;
     let mut sub_ok = false;
     let mut was_ready = false;
@@ -440,6 +453,13 @@ async fn sync_once(
                 }
                 if awaiting_pong.is_none() {
                     awaiting_pong = Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                }
+            }
+            Some(mut msg) = voice_out.recv() => {
+                msg["id"] = next_id.into();
+                next_id += 1;
+                if send_json(&mut ws, msg).await.is_err() {
+                    break;
                 }
             }
             _ = async {
@@ -536,6 +556,13 @@ async fn sync_once(
                                 let mut st = state.write().unwrap();
                                 if st.sounds.len() >= 16 { st.sounds.pop_front(); }
                                 st.sounds.push_back((Instant::now(), data.take()));
+                            }
+                        }
+                        voice::EVENT => {
+                            if let Some(mut busy) = voice.push(v["event"]["data"].take()) {
+                                busy["id"] = next_id.into();
+                                next_id += 1;
+                                let _ = send_json(&mut ws, busy).await;
                             }
                         }
                         "device_registry_updated" => {

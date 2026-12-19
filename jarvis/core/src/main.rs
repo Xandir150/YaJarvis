@@ -681,6 +681,7 @@ async fn run(f: Flags, store: settings::Store) {
     engine.run(det);
     let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
     app.wifi_setup.spawn_boot_watchdog();
+    web::voice_link::spawn(&app);
     #[cfg(unix)]
     {
         let app = app.clone();

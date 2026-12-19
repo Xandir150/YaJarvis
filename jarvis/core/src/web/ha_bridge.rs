@@ -1184,7 +1184,7 @@ pub async fn phrases_delete(State(app): State<App>, Path(id): Path<String>) -> R
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
     use crate::{
@@ -1203,7 +1203,7 @@ mod tests {
     };
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-    fn test_app() -> (App, std::path::PathBuf) {
+    pub(crate) fn test_app() -> (App, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("jarvis-ha-bridge-{}", rand_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(dir.join("settings.json")).unwrap();

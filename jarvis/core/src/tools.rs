@@ -569,6 +569,19 @@ impl Tools {
         self.vendor("homeassistant", "sounds", target.into(), Duration::from_secs(2)).await
     }
 
+    /// Просьбы «сказать» и «спросить» от Tehdom. Ждёт до 20 с, пока они появятся.
+    pub async fn ha_voice_wait(&self) -> Result<Vec<Value>, String> {
+        if !self.ready("homeassistant") {
+            return Err("Home Assistant не подключён".into());
+        }
+        let got = self.vendor("homeassistant", "voice_wait", Value::Null, Duration::from_secs(24)).await?;
+        Ok(got.as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn ha_voice_result(&self, result: Value) -> Result<(), String> {
+        self.vendor("homeassistant", "voice_result", result, Duration::from_secs(4)).await.map(|_| ())
+    }
+
     /// Выполнить фразу-активатор: Home Assistant сам запустит сценарий с этим предложением.
     pub async fn ha_run_phrase(&self, phrase: &str) -> Result<(String, bool), String> {
         let v = self.vendor("homeassistant", "run_phrase", phrase.into(), Duration::from_secs(8)).await?;

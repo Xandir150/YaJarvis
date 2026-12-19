@@ -17,6 +17,7 @@ mod device;
 mod wake_profiles;
 mod training;
 mod ha_bridge;
+pub(crate) mod voice_link;
 mod homeassistant;
 mod home_vendor;
 mod keys;

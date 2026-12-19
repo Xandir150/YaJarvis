@@ -10,6 +10,7 @@ mod rooms;
 mod scenes;
 #[cfg(test)]
 mod tests;
+mod voice;
 mod ws;
 
 use serde::{Deserialize, Serialize};
@@ -769,6 +770,13 @@ impl HomeAssistant {
                     .filter(|(at, data)| at.elapsed() < Duration::from_secs(8) && data["target"] == text)
                     .map(|(_, data)| data).collect()))
             }
+            "voice_wait" => {
+                // само подключение не держим: если настройки сменятся, старое закроется сразу
+                let voice = c.ws.voice.clone();
+                drop(c);
+                Ok(voice.wait().await)
+            }
+            "voice_result" => c.ws.voice.answer(args),
             "automations" => c.list_automations(args["local_only"] == true).await,
             "save_automation" => c.save_automation(args).await,
             "delete_automation" => c.delete_automation(text).await,
