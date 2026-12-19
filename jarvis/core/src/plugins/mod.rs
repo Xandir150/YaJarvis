@@ -219,7 +219,7 @@ impl Manifest {
         if self.main.is_empty() || self.main.contains("..") || self.main.starts_with('/') || self.main.contains('\\') {
             return Err("main плагина — имя файла внутри архива".into());
         }
-        if self.kind == "rust" && (!cfg!(target_os = "linux") || self.arch != arch()
+        if self.kind == "rust" && (!cfg!(any(target_os = "linux", target_os = "android")) || self.arch != arch()
             || self.api != PLUGIN_API || self.main.contains('/')
             || matches!(self.main.as_str(), "data" | "data.json" | "plugin.json" | ".")
             || !self.main.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)))

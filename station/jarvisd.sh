@@ -8,6 +8,20 @@
 D=/data/opt/jarvisd
 RUN=/tmp/jarvisd
 LAUNCH=/system/vendor/quasar/launch.json
+MAIND=/system/vendor/quasar/maind
+RC_LOCAL=/system/etc/rc.local
+# Станция 1 (tulip) на Android: нет /tmp, /etc/init.d, aplay; mount/start-stop-daemon берём из busybox.
+# launcher Алисы там нельзя перезапускать (колонка уходит в перезагрузку), поэтому хук ставится
+# подменой самого maind обёрткой, а перезапускается только голосовой процесс (platformd).
+ANDROID=0
+if [ -x /system/bin/linker64 ] && [ -x /system/bin/busybox-smp ]; then
+    ANDROID=1
+    RUN=/dev/jarvisd
+    mount() { /system/bin/busybox-smp mount "$@"; }
+    umount() { /system/bin/busybox-smp umount "$@"; }
+    start-stop-daemon() { /system/bin/busybox-smp start-stop-daemon "$@"; }
+    awk() { /system/bin/busybox-smp awk "$@"; }
+fi
 NO_ALICE=$D/no-alice
 PID=$RUN/jarvisd.pid
 LOOP=$RUN/loop.pid
@@ -22,6 +36,7 @@ mounted() { grep -q " $1 " /proc/mounts; }
 running() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
 
 no_alice_on() {
+    [ "$ANDROID" = 1 ] && return 0
     echo 1 > /proc/sys/vm/overcommit_memory 2>/dev/null || true
     [ -x /system/vendor/quasar/activate_adb.sh ] && /system/vendor/quasar/activate_adb.sh check || true
     if [ -f "$LAUNCH" ] && ! mounted "$LAUNCH"; then
@@ -36,7 +51,49 @@ no_alice_on() {
     fi
 }
 
+android_hook_on() {
+    [ -f "$D/no-mic" ] && return 0
+    [ -x "$D/vqe_tap.so" ] || return 0
+    mkdir -p "$D/real"
+    # Настоящий maind копируем файлом ДО подмены: иначе обёртка запустила бы сама себя. Второй bind-mount
+    # не подходит: новое монтирование поверх maind распространяется на «пир» и зацикливает запуск.
+    if ! mounted "$MAIND"; then
+        if [ ! -x "$D/real/maind" ] || [ "$(wc -c < "$MAIND")" != "$(wc -c < "$D/real/maind")" ]; then
+            cp "$MAIND" "$D/real/maind.new" && chmod 755 "$D/real/maind.new" && mv -f "$D/real/maind.new" "$D/real/maind" || return 0
+        fi
+    fi
+    [ -x "$D/real/maind" ] || return 0
+    cat > "$RUN/maind-wrapper" <<EOF
+#!/system/bin/sh
+export LD_PRELOAD=$D/vqe_tap.so
+export LD_LIBRARY_PATH=/system/vendor/quasar/libs
+export JARVIS_MIC_SOCKET=$RUN/mic.sock
+exec $D/real/maind "\$@"
+EOF
+    chmod 755 "$RUN/maind-wrapper"
+    mounted "$MAIND" || mount --bind "$RUN/maind-wrapper" "$MAIND" || return 0
+    # Алиса могла стартовать раньше нас: перезапускаем только голосовой процесс, launcher вернёт его сам
+    for p in /proc/[0-9]*; do
+        [ -r "$p/cmdline" ] || continue
+        if tr '\0' '\n' <"$p/cmdline" 2>/dev/null | awk -F/ '
+            NR == 1 { maind = ($NF == "maind"); next }
+            maind && /^--(platformd|cucumber)$/ { found = 1 }
+            END { exit !found }
+        '; then
+            grep -q 'vqe_tap\.so' "$p/maps" 2>/dev/null || kill -9 "${p#/proc/}" 2>/dev/null
+        fi
+    done
+}
+
+android_hook_off() {
+    while mounted "$MAIND"; do umount "$MAIND" || break; done
+}
+
 mic_on() {
+    if [ "$ANDROID" = 1 ]; then
+        android_hook_on
+        return 0
+    fi
     # В автономном режиме (no-alice) микрофон ведёт jarvis-vqe без Алисы.
     # Без jarvis-vqe Алису не выключаем: иначе колонка остаётся совсем без микрофона.
     if [ -f "$NO_ALICE" ]; then
@@ -141,6 +198,26 @@ stop() {
 }
 
 mic_state() {
+    if [ "$ANDROID" = 1 ]; then
+        mounted "$MAIND" || { echo "хук не настроен"; return; }
+        for p in /proc/[0-9]*; do
+            [ -r "$p/cmdline" ] || continue
+            if tr '\0' '\n' <"$p/cmdline" 2>/dev/null | awk -F/ '
+                NR == 1 { maind = ($NF == "maind"); next }
+                maind && /^--(platformd|cucumber)$/ { found = 1 }
+                END { exit !found }
+            '; then
+                if grep -q 'vqe_tap\.so' "$p/maps" 2>/dev/null; then
+                    [ -s "$RUN/mic.sock.seen" ] && echo "подключён" || echo "хук загружен, но звук не поступает"
+                else
+                    echo "не загружен (перезапустите голосовой процесс)"
+                fi
+                return
+            fi
+        done
+        echo "голосовой процесс не найден"
+        return
+    fi
     if [ -f "$NO_ALICE" ]; then
         if running "$VQE_PID"; then
             if [ -s "$RUN/mic.sock.seen" ]; then
@@ -222,6 +299,20 @@ status)
 uninstall)
     stop
     touch "$D/disabled"
+    if [ "$ANDROID" = 1 ]; then
+        android_hook_off
+        if grep -q "jarvisd.sh boot" "$RC_LOCAL" 2>/dev/null && mount -o remount,rw /system 2>/dev/null; then
+            grep -v "jarvisd.sh boot" "$RC_LOCAL" > "$RUN/rc.local.new" && cat "$RUN/rc.local.new" > "$RC_LOCAL"
+            mount -o remount,ro /system 2>/dev/null
+        fi
+        # снять хук из памяти Алисы: перезапуск только её голосового процесса, без перезагрузки колонки
+        for p in /proc/[0-9]*; do
+            grep -q 'vqe_tap\.so' "$p/maps" 2>/dev/null && kill -9 "${p#/proc/}" 2>/dev/null
+        done
+        rm -rf "$D" "$RUN"
+        sync
+        exit 0
+    fi
     while mounted "$LAUNCH"; do umount "$LAUNCH" || break; done
     mount -o remount,rw / 2>/dev/null
     rm -f "$INIT" /etc/init.d/S96jarvisd

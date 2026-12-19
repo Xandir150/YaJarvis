@@ -73,7 +73,7 @@ impl Mic {
         last > 0 && now_ms().saturating_sub(last) < 3000
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn received_frames(&self) -> bool {
         self.seen.load(Ordering::Relaxed) != 0
     }
@@ -83,7 +83,7 @@ impl Mic {
         if self.online() {
             return String::new();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let no_mic = std::path::Path::new("/data/opt/jarvisd/no-mic").exists();
             let no_alice = !no_mic
@@ -99,11 +99,11 @@ impl Mic {
             }
             return why_from_state(no_mic, no_alice, &maps, model_id, has_hifi_dsp);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         String::new()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn socket_hint(&self) -> Option<&'static str> {
         use std::{io::Read, os::unix::fs::FileTypeExt};
         if !self.path.metadata().is_ok_and(|m| m.file_type().is_socket()) {
@@ -464,12 +464,12 @@ fn quiet_chunk(pcm: &[i16]) -> bool {
 /// Pipe к aplay по умолчанию 64 КБ (~0.7 с при 48 кГц моно): отставание в нём не видно и не
 /// догоняется. Ужимаем до 16 КБ, остальное ждёт в нашей очереди, где мы его видим.
 fn shrink_pipe(stdin: &ChildStdin) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     unsafe {
         use std::os::unix::io::AsRawFd;
         libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 16 * 1024);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = stdin;
 }
 
@@ -566,7 +566,7 @@ pub fn send_wav(sock: &std::path::Path, wav: &std::path::Path) -> std::io::Resul
 }
 
 /// Причина отсутствия сигнала с микрофона на Linux-колонке по результатам диагностики.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(any(target_os = "linux", target_os = "android"), test))]
 pub(crate) fn why_from_state(
     no_mic: bool,
     no_alice: bool,

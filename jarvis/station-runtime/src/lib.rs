@@ -1,3 +1,17 @@
+/// Каталог в памяти для сокетов, pid и журнала: на Linux-станциях это /tmp, на Android /tmp нет, но /dev это tmpfs.
+#[cfg(not(target_os = "android"))]
+#[macro_export]
+macro_rules! run_path {
+    () => { "/tmp/jarvisd" };
+    ($f:literal) => { concat!("/tmp/jarvisd/", $f) };
+}
+#[cfg(target_os = "android")]
+#[macro_export]
+macro_rules! run_path {
+    () => { "/dev/jarvisd" };
+    ($f:literal) => { concat!("/dev/jarvisd/", $f) };
+}
+
 pub mod backup;
 pub mod model;
 pub mod quasar;

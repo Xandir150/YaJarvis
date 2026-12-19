@@ -24,7 +24,7 @@ fn main() -> io::Result<()> {
     let runtime = args
         .next()
         .map(PathBuf::from)
-        .unwrap_or_else(|| "/tmp/jarvisd".into());
+        .unwrap_or_else(|| jarvis_station::run_path!().into());
     fs::create_dir_all(&runtime)?;
     #[cfg(unix)]
     unsafe {

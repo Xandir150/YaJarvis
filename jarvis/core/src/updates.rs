@@ -127,7 +127,7 @@ impl Updater {
     pub fn new(data: PathBuf, store: Store, host: Arc<Host>) -> Self {
         Self {
             data,
-            legacy_run: PathBuf::from("/tmp/jarvisd"),
+            legacy_run: PathBuf::from(jarvis_station::run_path!()),
             store,
             host,
             status: Mutex::default(),
@@ -792,7 +792,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             updater.legacy_next_path(),
-            Some(PathBuf::from("/tmp/jarvisd/jarvisd.next"))
+            Some(PathBuf::from(jarvis_station::run_path!("jarvisd.next")))
         );
 
         let _ = std::fs::remove_dir_all(&dir);

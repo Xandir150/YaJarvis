@@ -36,7 +36,7 @@ pub fn boot_id() -> Option<String> {
 }
 
 fn reboot_origin(data_dir: &Path) -> Result<String, String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if data_dir == Path::new("/data/opt/jarvisd")
         && unsafe { libc::geteuid() } == 0
         && (Path::new("/etc/init.d/S98jarvisd").is_file() || Path::new("/etc/init.d/S96jarvisd").is_file())
