@@ -3,7 +3,10 @@
 
 #[path = "plugin_wake.rs"]
 mod plugin_wake;
+#[path = "voice_input.rs"]
+mod voice_input;
 
+use jarvis_dsp::echo::{CaptureStats, VoiceProcessor};
 use crate::{
     alice,
     audio::{Mic, Player},
@@ -38,6 +41,7 @@ mod text;
 pub(crate) mod voice_preview;
 #[path="wake_reply.rs"]
 mod wake_reply;
+pub(crate) use wake_reply::ReplySet;
 
 #[derive(Clone)]
 struct PendingWake {
@@ -47,6 +51,19 @@ struct PendingWake {
     profile_id: Option<String>,
 }
 
+/// Встроенный распознаватель команд слушает фразу одновременно с открытием разговора.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+enum LocalTurn {
+    #[default]
+    Idle,
+    /// Слушает и распознаёт: звук модели пока не отдаём.
+    Listening,
+    /// Фраза распознана, проверяем и выполняем команду.
+    Deciding,
+    /// Ждать больше нельзя: звук ушёл модели, выполнять команду уже поздно.
+    Cut,
+}
+
 #[derive(Default)]
 struct St {
     live: Option<Arc<dyn Session>>,
@@ -54,6 +71,8 @@ struct St {
     holding: bool,   // разговора с моделью ещё нет — звук с момента слова копится в hold
     hold: Vec<i16>,  // уйдёт модели целиком, когда разговор откроется
     phrase_claimed: bool,
+    local_turn: LocalTurn,
+    local_epoch: u64,  // чей распознаватель сейчас в `local_turn`: старый поток не сбросит новый
     aborted: bool,   // «Стоп» или «Алиса», пока разговор ещё не открыт
     ring: VecDeque<i16>,  // последние ~3 с микрофона: само слово и начало фразы
     last_wake: Option<Instant>,
@@ -65,14 +84,28 @@ struct St {
     playback_started_at: Option<Instant>,
     playback_ends_at: Option<Instant>,
     end_reason: Option<&'static str>,
+    cancel_signaled: bool,
 }
 
-/// Сколько глушить микрофон после конца фразы: звук отстаёт от записи в плеер на канал к aplay
-/// (до ~0,7 с при потоке быстрее реального времени) и буфер dmix (160 мс). С 0,45 с хвост фразы
-/// звучал уже в открытый микрофон, и модель (ElevenLabs, Gemini) обрывала себя. Громкий голос
-/// хозяина в это время пропускает шлюз перебивания.
-const ECHO_TAIL: Duration = Duration::from_millis(800);
-const INTERRUPT_ECHO_TAIL: Duration = Duration::from_millis(220);
+impl St {
+    // Завершение по таймауту может совпасть с кнопкой или командой «стоп».
+    fn claim_cancel(&mut self) -> bool {
+        if self.cancel_signaled || self.aborted || (!self.busy && self.live.is_none()) {
+            return false;
+        }
+        self.cancel_signaled = true;
+        true
+    }
+}
+
+/// Сколько помечать воспроизведение активным после конца записи в aplay с учётом хвоста буфера ALSA
+/// (~80–160 мс): WebRTC AEC3 чистит эхо непрерывно, а короткое окно лишь синхронизирует смену фаз.
+const ECHO_TAIL: Duration = Duration::from_millis(250);
+/// Детектор человеческой речи из прошивки Станции (тот же, что у Алисы).
+const HUMAN_VAD_MODEL: &str = "/system/vendor/quasar/spotter_models/vad";
+/// Детектор интонации перебивания из прошивки (`<intonation>`): человек начал перебивать говорящую колонку.
+const INTONATION_MODEL: &str = "/system/vendor/quasar/spotter_models/intonationInterruption";
+const INTERRUPT_ECHO_TAIL: Duration = Duration::from_millis(120);
 const WAKE_INTERRUPT_AEC_GRACE: Duration = Duration::from_millis(550);
 const WAKE_INTERRUPT_MIN_PROB: f32 = 0.88;
 const MAX_SILENT_SESSION: Duration = Duration::from_secs(45);
@@ -204,6 +237,52 @@ impl InitialAudioDiag {
     }
 }
 
+/// Сколько отсчётов с конца буфера взять, чтобы слово активации попало в разговор целиком.
+/// Обрывок слова («…арвис») модель склеивает с началом команды: «Джарвис, выключи» превращалось
+/// в «жарюсь. Включи». Ищем паузу перед словом по громкости: не ближе 0,8 с и не дальше 2 с
+/// от срабатывания; если паузы нет (говорили без остановки или шумно) — 1,5 с.
+fn wake_word_tail(preroll: &[i16]) -> usize {
+    const FRAME: usize = RATE / 50;
+    const MIN: usize = RATE * 4 / 5;
+    const MAX: usize = RATE * 2;
+    const FALLBACK: usize = RATE * 3 / 2;
+    const QUIET_FRAMES: usize = 8;
+    const LEAD: usize = 3 * FRAME;
+    if preroll.len() <= MIN {
+        return preroll.len();
+    }
+    let rms: Vec<f64> = preroll
+        .rchunks(FRAME)
+        .filter(|f| f.len() == FRAME)
+        .map(|f| (f.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / FRAME as f64).sqrt())
+        .collect(); // rms[0] — последний кадр
+    if rms.len() * FRAME <= MIN {
+        return FALLBACK.min(preroll.len());
+    }
+    let mut sorted = rms.clone();
+    sorted.sort_by(f64::total_cmp);
+    let floor = sorted[sorted.len() / 10];
+    let quiet = (floor * 2.2).max(floor + 90.0);
+    let mut run = 0;
+    for (i, level) in rms.iter().enumerate() {
+        let back = (i + 1) * FRAME;
+        if back > MAX {
+            break;
+        }
+        if *level <= quiet {
+            run += 1;
+            // пауза перед словом: тихие кадры [i+1-run, i], слово начинается сразу после них
+            let start = (i + 1 - run) * FRAME;
+            if run >= QUIET_FRAMES && start >= MIN {
+                return (start + LEAD).clamp(MIN, MAX).min(preroll.len());
+            }
+        } else {
+            run = 0;
+        }
+    }
+    FALLBACK.min(preroll.len())
+}
+
 /// Атомарная передача накопленного после wake word аудио (`st.hold`) и (если нет локального отклика)
 /// хвоста `preroll` в голосовую сессию строго до публикации `st.live`.
 /// Гарантирует сохранение порядка кадров, отсутствие дублей и сохранность `st.hold` при наличии кеша.
@@ -244,7 +323,7 @@ fn handoff_initial_audio(
     } else {
         let before = match engine {
             "chatgpt" | "classic" => preroll.len().saturating_sub(RATE / 4),
-            "gemini" => preroll.len().saturating_sub(RATE * 4 / 5),
+            "gemini" => preroll.len().saturating_sub(wake_word_tail(preroll)),
             _ => 0,
         };
         &preroll[before..]
@@ -294,6 +373,7 @@ impl EchoWindow {
     }
 
     fn played_with_tail(&mut self, now: Instant, pcm: &[i16], rate: usize, tail: Duration) {
+        if rate == 0 || pcm.is_empty() { return; }
         let start = self.queued_until.map_or(now, |end| end.max(now));
         let end = start + Duration::from_secs_f64(pcm.len() as f64 / rate as f64);
         self.queued_until = Some(end);
@@ -319,6 +399,7 @@ impl EchoWindow {
 }
 
 struct AlarmRampInner {
+    target: u8,
     fade_in_s: u16,
     hw_ramp: bool,
     started: Mutex<Option<Instant>>,
@@ -346,6 +427,10 @@ impl AlarmRampHandle {
         let Some(started) = *self.inner.started.lock().unwrap() else {
             return 0.0;
         };
+        if self.inner.fade_in_s==crate::timers::GENTLE_RAMP_S && !self.inner.hw_ramp {
+            let lvl=crate::speakervol::alarm_ramp_level(started.elapsed().as_secs_f64(),self.inner.fade_in_s,self.inner.target);
+            return (lvl/10.0).powi(2);
+        }
         alarm_software_gain(
             started.elapsed().as_secs_f64(),
             self.inner.fade_in_s,
@@ -361,6 +446,7 @@ impl AlarmRampHandle {
     pub(crate) fn for_test(fade_in_s: u16, hw_ramp: bool) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::new(AlarmRampInner {
+                target: 10,
                 fade_in_s,
                 hw_ramp,
                 started: Mutex::new(Some(Instant::now())),
@@ -380,6 +466,7 @@ impl AlarmRamp {
     pub fn start(timers: Arc<crate::timers::Timers>, target_volume: u8, fade_in_s: u16) -> Self {
         let hw_ramp = crate::speakervol::alarm_vol_begin(target_volume, fade_in_s);
         let inner = Arc::new(AlarmRampInner {
+            target: target_volume.clamp(1,10),
             fade_in_s,
             hw_ramp,
             started: Mutex::new(None),
@@ -452,6 +539,7 @@ pub struct Engine {
     pub gemini_pool: Arc<crate::gemini_pool::GeminiPool>,
     pub mic: Arc<Mic>,
     pub player: Arc<Player>,
+    cues: Arc<crate::sounds::cues::Mixer>,
     pub leds: Arc<Leds>,
     pub journal: Arc<Journal>,
     pub tools: Arc<Tools>,
@@ -467,6 +555,7 @@ pub struct Engine {
     recording_word: AtomicBool,
     training_active: AtomicBool,
     training_until: Mutex<Option<Instant>>,
+    alice_interaction: Mutex<AliceInteraction>,
     speech_epoch: AtomicU64,
     speech_notify: tokio::sync::Notify,
     saying: AtomicBool,
@@ -476,6 +565,13 @@ pub struct Engine {
     cmds: std::sync::OnceLock<crate::cmdspot::CmdSpotter>,
     alice_wake: std::sync::OnceLock<crate::cmdspot::CmdSpotter>,
     yandex_wake: std::sync::OnceLock<crate::cmdspot::CmdSpotter>,
+    /// Нейросетевой детектор человеческой речи из прошивки (spotter_models/vad, как у Алисы):
+    /// пока Джарвис говорит, отличает голос хозяина от остатка эха и открывает шлюз перебивания раньше.
+    human_vad: std::sync::OnceLock<crate::cmdspot::CmdSpotter>,
+    intonation: std::sync::OnceLock<crate::cmdspot::CmdSpotter>,
+    human_until: Mutex<Option<Instant>>,
+    /// Ассистент последнего разговора — чат на главной показывает его.
+    last_profile: Mutex<Option<String>>,
     /// Быстрые фразы-активаторы: сеанс Vosk после слова и кеш фраз из сценариев HA.
     phrase_spot: Mutex<Option<crate::phrasespot::Spot>>,
     phrases: crate::phrasespot::Phrases,
@@ -505,126 +601,26 @@ pub fn loud(pcm: &[i16]) -> bool {
 
 const PLAYBACK_TAIL_GRACE: Duration = Duration::from_millis(250);
 
-/// Шлюз перебивания: пока Джарвис говорит, в облако идёт живой микрофон только когда в комнате
-/// заметно громче остатка его собственного голоса. Эхоподавление колонки убирает голос не до конца,
-/// и Gemini, услышав этот остаток, обрывал сам себя.
-#[derive(Default)]
-struct BargeGate {
-    /// Сглаженный уровень эха (RMS), пока шлюз закрыт; 0 — ещё не измерен.
-    echo: f64,
-    open_until: Option<Instant>,
-    speaking_since: Option<Instant>,
-    onset: Vec<i16>,
-    onset_peak: f64,
-    /// Для журнала: самый громкий кадр за ответ и сколько раз шлюз открывался.
-    loudest: f64,
-    opened: u32,
-}
-
-enum BargeFrame {
-    Pending,
-    Silence(usize),
-    Live,
-    Onset(Vec<i16>),
-}
-
-impl BargeFrame {
-    fn feed(self, session: &dyn Session, input: &[i16], boost_db: i64) {
-        let pcm = match &self {
-            Self::Pending => return,
-            Self::Silence(samples) => return feed_silence(session, *samples),
-            Self::Live => input,
-            Self::Onset(onset) => onset.as_slice(),
-        };
-        if boost_db > 0 {
-            session.feed(&boost(pcm, boost_db));
-        } else {
-            session.feed(pcm);
-        }
+fn feed_voice(session: &dyn Session, pcm: &[i16], boost_db: i64) {
+    if pcm.is_empty() {
+        return;
+    }
+    if boost_db > 0 {
+        session.feed(&boost(pcm, boost_db));
+    } else {
+        session.feed(pcm);
     }
 }
 
 fn feed_silence(session: &dyn Session, samples: usize) {
     static ZERO: [i16; RATE / 4] = [0; RATE / 4];
+    if samples == 0 {
+        return;
+    }
     if samples <= ZERO.len() {
         session.feed(&ZERO[..samples]);
     } else {
         session.feed(&vec![0; samples]);
-    }
-}
-
-impl BargeGate {
-    /// Во сколько раз голос хозяина должен быть громче эха (≈ +6 дБ).
-    const RATIO: f64 = 2.0;
-    /// Ниже этого RMS — не речь хозяина, а шум или тихое эхо.
-    const MIN_RMS: f64 = 350.0;
-    /// Первые миллисекунды ответа только меряем эхо: уровень ещё не известен.
-    const LEARN: Duration = Duration::from_millis(300);
-    /// Короткий всплеск остаточного эха не считается началом речи.
-    const ONSET_SAMPLES: usize = RATE * 80 / 1000;
-    /// Сколько держать шлюз открытым после громкого кадра: слова не рвутся на слоги.
-    const HOLD: Duration = Duration::from_millis(850);
-
-    fn rms(pcm: &[i16]) -> f64 {
-        (pcm.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / pcm.len().max(1) as f64).sqrt()
-    }
-
-    /// Джарвис замолчал: следующий ответ меряем заново.
-    fn reset(&mut self) -> usize {
-        let Some(since) = self.speaking_since else { return 0 };
-        if since.elapsed() > Duration::from_secs(1) {
-            log::info!(
-                "перебивание: за ответ эхо ~{:.0}, громче всего {:.0}, порог {:.0}, открывался {} раз",
-                self.echo,
-                self.loudest,
-                (self.echo * Self::RATIO).max(Self::MIN_RMS),
-                self.opened
-            );
-        }
-        let pending = self.onset.len();
-        *self = Self::default();
-        pending
-    }
-
-    /// Буфер короткого кандидата уходит целиком: речью при подтверждении или тишиной при отказе.
-    fn filter(&mut self, pcm: &[i16], now: Instant) -> BargeFrame {
-        let level = Self::rms(pcm);
-        let since = *self.speaking_since.get_or_insert(now);
-        let open = self.open_until.is_some_and(|until| now < until);
-        let learning = now.duration_since(since) < Self::LEARN;
-        let above_echo = level > (self.echo * Self::RATIO).max(Self::MIN_RMS);
-        self.loudest = self.loudest.max(level);
-        if open {
-            if above_echo {
-                self.open_until = Some(now + Self::HOLD);
-            }
-            return BargeFrame::Live;
-        }
-        if !learning && above_echo {
-            self.onset.extend_from_slice(pcm);
-            self.onset_peak = self.onset_peak.max(level);
-            if self.onset.len() < Self::ONSET_SAMPLES {
-                return BargeFrame::Pending;
-            }
-            self.opened += 1;
-            self.onset_peak = 0.0;
-            log::info!("перебивание: голос поверх ответа (уровень {level:.0}, эхо {:.0})", self.echo);
-            self.open_until = Some(now + Self::HOLD);
-            return BargeFrame::Onset(std::mem::take(&mut self.onset));
-        }
-        let suppressed = pcm.len() + self.onset.len();
-        self.onset.clear();
-        // Учитываем короткий всплеск в оценке эха, чтобы он не пробивал шлюз на каждом слоге.
-        self.echo = self.echo.max(std::mem::take(&mut self.onset_peak) * 0.55);
-        // Эхо меряем быстро вверх (громкая фраза ответа) и медленно вниз.
-        self.echo = if self.echo == 0.0 {
-            level
-        } else if level > self.echo {
-            self.echo * 0.7 + level * 0.3
-        } else {
-            self.echo * 0.97 + level * 0.03
-        };
-        BargeFrame::Silence(suppressed)
     }
 }
 
@@ -707,7 +703,7 @@ pub fn boost(pcm: &[i16], db: i64) -> Vec<i16> {
         return pcm.to_vec();
     }
     let k = 10f64.powf(db as f64 / 20.0);
-    pcm.iter().map(|&v| (v as f64 * k).clamp(-32767.0, 32767.0) as i16).collect()
+    pcm.iter().map(|&v| jarvis_dsp::audio::soft_clip(v as f64 * k)).collect()
 }
 
 /// Отправить событие жизненного цикла диалога плагинам с правом `events`.
@@ -820,7 +816,7 @@ fn short(e: &str) -> String {
 
 fn command_settled(schedule: fastcmd::AliceSchedule, is_stop: bool, since: Duration, quiet_for: Duration) -> bool {
     match schedule {
-        fastcmd::AliceSchedule::None if is_stop => since >= Duration::from_millis(350),
+        fastcmd::AliceSchedule::None if is_stop => since >= Duration::from_millis(160),
         fastcmd::AliceSchedule::None => since >= Duration::from_millis(450)
             && (quiet_for >= Duration::from_millis(450) || since >= Duration::from_millis(1600)),
         fastcmd::AliceSchedule::Ready => since >= Duration::from_millis(750)
@@ -828,6 +824,12 @@ fn command_settled(schedule: fastcmd::AliceSchedule, is_stop: bool, since: Durat
         fastcmd::AliceSchedule::Pending => since >= Duration::from_millis(2200)
             && quiet_for >= Duration::from_millis(750),
     }
+}
+
+fn note_settled(finalized: bool, since: Duration, quiet: Duration) -> bool {
+    // A provider can finalize the first sentence before the speaker finishes dictating.
+    let stable = if finalized { 850 } else { 1450 };
+    since >= Duration::from_millis(stable) && quiet >= Duration::from_millis(1000)
 }
 
 fn command_settled_ex(
@@ -1108,12 +1110,15 @@ impl Engine {
         raw_mic: Arc<crate::audio::RawMicBuf>,
     ) -> Arc<Engine> {
         let gemini_pool = crate::gemini_pool::GeminiPool::load(data.join("gemini-quota.json"));
+        let _ = tools.gemini_pool.set(gemini_pool.clone());
         Arc::new(Engine {
             store, host, proxy, gemini_pool, mic, player, leds, journal, tools, music, listener, data, timers, bio, raw_mic, rt,
+            cues: Arc::default(),
             st: Mutex::default(), reset_wake: AtomicBool::new(false),
             recording_word: AtomicBool::new(false), training_active: AtomicBool::new(false), training_until: Mutex::new(None),
+            alice_interaction: Default::default(),
             speech_epoch: AtomicU64::new(0), speech_notify: tokio::sync::Notify::new(), saying: AtomicBool::new(false), previews: Default::default(),
-            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(),
+            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), human_vad: Default::default(), intonation: Default::default(), human_until: Mutex::new(None), last_profile: Mutex::new(None),
             phrase_spot: Default::default(), phrases: Default::default(),
             last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), error_speaking: AtomicBool::new(false),
             alarm_preview: AtomicBool::new(false),
@@ -1132,13 +1137,21 @@ impl Engine {
     }
 
     fn refresh_smart_gain(&self) {
-        let enabled = self.store.with(|s| s.smart_volume && !s.is_night());
+        let enabled = self.store.with(|s| s.smart_volume && !s.smart_speaker_volume && !s.is_night());
         let gain = if enabled {
-            self.noise.lock().unwrap().gain_factor()
+            self.noise.lock().unwrap().gain_factor().min(1.08)
         } else {
             1.0
         };
         self.smart_gain_bits.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn snooze_alarm(&self) -> Result<(),String> {
+        self.timers.snooze(self.store.now().timestamp().as_second(),600)?;
+        self.stop_alarm_stream();
+        self.player.interrupt_now();
+        self.leds.set(Mode::Off);
+        Ok(())
     }
 
     pub fn alarm_blocks_voice(&self) -> bool {
@@ -1242,9 +1255,6 @@ impl Engine {
         self.dismiss_timer_force(reason)
     }
 
-    /// Громкость колонки, на которой звучит напоминание (как у Алисы).
-    pub const REMINDER_VOLUME: i64 = 7;
-
     /// Заранее озвучить текст напоминания голосом активного ассистента и положить в кеш.
     /// Ждём, пока закончится разговор: бесплатный ElevenLabs держит одну сессию за раз.
     pub fn prepare_reminder(&self, item: &crate::timers::Item) {
@@ -1257,7 +1267,7 @@ impl Engine {
             std::thread::sleep(Duration::from_millis(500));
         }
         std::thread::sleep(Duration::from_millis(800));
-        if !self.timers.is_pending(&item.id) || self.talking() {
+        if self.timers.get(&item.id).is_none_or(|current| current.label != item.label) || self.talking() {
             return;
         }
         let profile = self.store.with(|s| s.active_profile());
@@ -1268,9 +1278,14 @@ impl Engine {
         }
     }
 
-    /// Пришло время напоминания: звук уведомления на громкости 7, затем сам текст. Дважды,
-    /// если не сказали «стоп». Потом громкость возвращается как была.
+    /// Проигрываем уведомление на выбранной пользователем громкости.
     pub fn remind(&self, item: &crate::timers::Item) {
+        if self.store.with(|s| s.dnd()) {
+            self.timers.dismiss();
+            crate::led::station_event("notification_passive");
+            return;
+        }
+        crate::led::station_event("notification_available");
         while self.timers.is_ringing() && self.talking() {
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -1278,11 +1293,6 @@ impl Engine {
             return;
         }
         let text = crate::timers::reminder_speech(&item.label);
-        let before = crate::speakervol::speaker_volume();
-        let louder = before.is_some_and(|v| v != Self::REMINDER_VOLUME) || before.is_none();
-        if louder {
-            let _ = crate::speakervol::set_alice_volume(Self::REMINDER_VOLUME);
-        }
         self.leds.set(Mode::Alarm);
         for round in 0..2 {
             if !self.timers.is_ringing() {
@@ -1309,12 +1319,6 @@ impl Engine {
             }
         }
         self.timers.dismiss();
-        if louder
-            && let Some(v) = before
-            && crate::speakervol::speaker_volume() == Some(Self::REMINDER_VOLUME)
-        {
-            let _ = crate::speakervol::set_alice_volume(v);
-        }
         if !self.talking() {
             self.leds.set(Mode::Off);
         }
@@ -1331,6 +1335,31 @@ impl Engine {
 
     pub fn alice_wake_available(&self) -> bool {
         self.alice_wake.get().is_some()
+    }
+
+    pub fn reset_last_profile(&self) {
+        if !self.talking() {
+            *self.last_profile.lock().unwrap() = None;
+        }
+    }
+
+    /// Последний вызванный ассистент до ручного выбора профиля.
+    pub fn last_profile(&self) -> Option<String> {
+        self.last_profile.lock().unwrap().clone()
+    }
+
+    /// Событие нейросетевого детектора речи: «<speech_started>» / «<speech_finished>».
+    fn on_human_vad(&self, event: &str) {
+        let mut until = self.human_until.lock().unwrap();
+        if event.contains("started") {
+            *until = Some(Instant::now() + Duration::from_secs(4));
+        } else if event.contains("finished") {
+            *until = Some(Instant::now() + Duration::from_millis(300));
+        }
+    }
+
+    fn human_speaking(&self) -> bool {
+        self.human_until.lock().unwrap().is_some_and(|t| t > Instant::now())
     }
 
     pub fn yandex_wake_available(&self) -> bool {
@@ -1363,6 +1392,8 @@ impl Engine {
             ) {
                 let _ = self.alice_wake.set(a);
             }
+        } else {
+            log::info!("активация: штатная модель «Алиса» не найдена на прошивке");
         }
         if let Some(model) = crate::cmdspot::activation_model_dir_for("yandex") {
             let w = Arc::downgrade(self);
@@ -1376,6 +1407,39 @@ impl Engine {
                 }),
             ) {
                 let _ = self.yandex_wake.set(y);
+            }
+        } else {
+            log::info!("активация: штатная модель «Яндекс» не найдена на прошивке");
+        }
+        let vad_model = std::path::PathBuf::from(HUMAN_VAD_MODEL);
+        if vad_model.join("flags.txt").is_file() {
+            let w = Arc::downgrade(self);
+            if let Some(v) = crate::cmdspot::CmdSpotter::new_with_model(
+                &self.data,
+                vad_model,
+                Arc::new(move |event: String| {
+                    if let Some(e) = w.upgrade() {
+                        e.on_human_vad(&event);
+                    }
+                }),
+            ) {
+                let _ = self.human_vad.set(v);
+            }
+        }
+        let intonation_model = std::path::PathBuf::from(INTONATION_MODEL);
+        if intonation_model.join("flags.txt").is_file() {
+            let w = Arc::downgrade(self);
+            if let Some(v) = crate::cmdspot::CmdSpotter::new_with_model(
+                &self.data,
+                intonation_model,
+                Arc::new(move |_event: String| {
+                    if let Some(e) = w.upgrade() {
+                        log::info!("перебивание: интонация перебивания");
+                        e.on_human_vad("started");
+                    }
+                }),
+            ) {
+                let _ = self.intonation.set(v);
             }
         }
         {
@@ -1442,11 +1506,30 @@ impl Engine {
                 let (_, rx) = e.mic.subscribe(256);
                 let mut batch = crate::training_io::AudioBatch::default();
                 let mut activity = InputActivity::default();
-                let mut gate = BargeGate::default();
+                let mut voice_proc: Option<VoiceProcessor> = None;
+                let mut render_chunk: Vec<i16> = Vec::with_capacity(1024);
+                let mut clean: Vec<i16> = Vec::with_capacity(320);
+                let mut last_render_gen: u64 = 0;
+                let mut double_talk = voice_input::DoubleTalkDetector::default();
+                // Как у Алисы: слово ищем и в шумоочищенном канале BNR (телевизор, вытяжка — ему не помеха).
+                let bnr_wake = !e.data.join("no-bnr-wake").exists();
+                let mut det_bnr: Option<crate::wake::Detector> = None;
+                let mut wake_trace = crate::wake::WakeTrace::default();
                 for raw in rx {
                     let training_enabled = e.host.wake_training();
-                    if let Some(replacement)=e.listener.take_reload(&e.data,&e.store,training_enabled){det=replacement;}
-                    let (live, busy, muted_input, input) = {
+                    if let Some(replacement) = e.listener.take_reload(&e.data, &e.store, training_enabled) {
+                        det = replacement;
+                        det_bnr = None;
+                        wake_trace = crate::wake::WakeTrace::default();
+                    }
+                    // три канала Яндекса для этого же кадра (только в режиме без Алисы, от jarvis-vqe)
+                    let mic_muted = e.mic.is_muted();
+                    let (multi, raw_alsa) = if mic_muted || e.mic.is_external_override() {
+                        None
+                    } else {
+                        crate::audio::multi().take(raw.len())
+                    }.unzip();
+                    let (live, busy, muted_input) = {
                         let mut st = e.st.lock().unwrap();
                         if st.ring.capacity() < 3 * RATE + RATE / 25 {
                             st.ring.reserve(3 * RATE + RATE / 25);
@@ -1467,18 +1550,54 @@ impl Engine {
                         if st.holding && st.live.is_none() && st.hold.len() < 20 * RATE {
                             st.hold.extend_from_slice(&raw);
                         }
-                        // VQE использует петлю с выхода на динамик. Остаточное эхо проверяем ниже.
-                        (st.live.clone(), st.busy, st.echo.muted(Instant::now()), raw.clone())
+                        let now = Instant::now();
+                        let playback = st.echo.muted(now);
+                        (st.live.clone(), st.busy, playback)
                     };
                     let boost_db = e.store.mic_boost_db();
                     let input_locked = live.as_ref().is_some_and(|session| session.dialog().followups_blocked());
-                    let heard = !muted_input && !input_locked && activity.observe(&input, busy, boost_db);
+                    let mut playing_voice = false;
+                    let mut proc_stats = CaptureStats::default();
+                    if live.is_some() && !mic_muted {
+                        let vp = voice_proc.get_or_insert_with(VoiceProcessor::new);
+                        let (rgen, is_playing) = e.player.take_render(&mut render_chunk);
+                        playing_voice = is_playing;
+                        if rgen != last_render_gen {
+                            vp.reset_playback();
+                            last_render_gen = rgen;
+                        }
+                        if !render_chunk.is_empty() {
+                            vp.feed_render(&render_chunk);
+                        }
+                        proc_stats = vp.process_capture(&raw, &mut clean, playing_voice || muted_input);
+                    } else {
+                        voice_proc = None;
+                        render_chunk.clear();
+                        clean.clear();
+                        last_render_gen = 0;
+                        if let Some(s) = double_talk.reset() {
+                            log::info!(
+                                "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",
+                                s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers
+                            );
+                        }
+                    }
+                    let activity_pcm: &[i16] = if live.is_some() && !mic_muted {
+                        &clean
+                    } else {
+                        &raw
+                    };
+                    let heard = !muted_input && !input_locked && !activity_pcm.is_empty() && activity.observe(activity_pcm, busy, boost_db);
                     e.input_bg_bits.store(activity.background().to_bits(), Ordering::Relaxed);
                     if heard {
                         let now = Instant::now();
                         e.st.lock().unwrap().input_at = Some(now);
                         if let Some(session) = &live {
-                            session.dialog().heard_input(now);
+                            if e.human_speaking() {
+                                session.dialog().confirmed_speech(now);
+                            } else {
+                                session.dialog().heard_input(now);
+                            }
                         }
                     }
                     if busy || live.is_some() {
@@ -1494,11 +1613,18 @@ impl Engine {
                             || offline_home
                             || e.timers.is_ringing()
                             || e.saying.load(Ordering::Relaxed)
+                            || e.player.playing()
                         {
-                            let quiet_music = !busy && live.is_none() && e.music_playing();
-                            match spot_feed_input(&raw, e.store.mic_gain_db(), quiet_music) {
-                                Some(pcm) => c.feed(&pcm),
-                                None => c.feed(&raw),
+                            // Как у Алисы: модель команд слушает основной канал VQE без нашего усиления
+                            // (+дБ и ограничитель на громком «стоп» рядом с колонкой искажают слово).
+                            if let Some(m) = multi.as_deref() {
+                                c.feed(&m.iter().map(|f| f[0]).collect::<Vec<i16>>());
+                            } else {
+                                let quiet_music = !busy && live.is_none() && e.music_playing();
+                                match spot_feed_input(&raw, e.store.mic_gain_db(), quiet_music) {
+                                    Some(pcm) => c.feed(&pcm),
+                                    None => c.feed(&raw),
+                                }
                             }
                         } else {
                             c.idle();
@@ -1506,6 +1632,10 @@ impl Engine {
                     }
                     if e.reset_wake.swap(false, Ordering::Relaxed) {
                         det.reset();
+                        wake_trace = crate::wake::WakeTrace::default();
+                        if let Some(d) = det_bnr.as_mut() {
+                            d.reset();
+                        }
                     }
                     let (want_alice_spotter, want_yandex_spotter) = e.store.with(|s| (
                         s.has_profile_wake("alice"),
@@ -1515,20 +1645,70 @@ impl Engine {
                     let want_local = enabled && crate::vqe_ctl::is_standalone_vqe();
                     if let Some(a) = e.alice_wake.get() {
                         if want_local && want_alice_spotter {
-                            a.feed(&raw);
+                            a.feed_multi(&raw, multi.as_deref());
                         } else {
                             a.stop_now();
                         }
                     }
                     if let Some(y) = e.yandex_wake.get() {
                         if want_local && want_yandex_spotter {
-                            y.feed(&raw);
+                            y.feed_multi(&raw, multi.as_deref());
                         } else {
                             y.stop_now();
                         }
                     }
                     let ready = e.listener.ready.load(Ordering::Relaxed);
-                    let hit = if ready && enabled { det.feed(&raw) } else { None }; // поток признаков непрерывный, и во время разговора
+                    use crate::wake::WakeCondition;
+                    let condition = (training_enabled && ready && enabled && (!busy || live.is_some()))
+                        .then(|| {
+                            if e.player.playing() || e.saying.load(Ordering::Relaxed) {
+                                WakeCondition::Reply
+                            } else if e.music_playing() {
+                                WakeCondition::Music
+                            } else {
+                                WakeCondition::Quiet
+                            }
+                        });
+                    let tuning = condition
+                        .and_then(|condition| condition.sensitivity(&e.store))
+                        .map(|sensitivity| jarvis_dsp::WakeTuning {
+                            sensitivity,
+                            // В диалоге низкий порог не должен запускать паузу
+                            // детектора до того, как слово сможет перебить ответ.
+                            min_prob: if live.is_some() { WAKE_INTERRUPT_MIN_PROB } else { 0.0 },
+                        });
+                    let hit = if ready && enabled { det.feed_in(&raw, tuning) } else { None };
+                    // Второй канал VQE или усиленный резервный ALSA — только пока ждём слово.
+                    let bnr = multi.as_deref().filter(|_| bnr_wake && ready && enabled && live.is_none() && !busy);
+                    let hit_bnr = bnr.and_then(|m| {
+                        let det_bnr = det_bnr.get_or_insert_with(|| crate::wake::load_detector(&e.data, &e.store, training_enabled));
+                        let mut pcm: Vec<i16> = m.iter().map(|f| f[1]).collect();
+                        jarvis_dsp::audio::gain_pcm(&mut pcm, e.store.mic_gain_db());
+                        det_bnr.feed_secondary(&pcm, tuning, raw_alsa.unwrap_or(false))
+                    });
+                    if let Some(condition) = condition.filter(|_| !mic_muted) {
+                        let near_bnr = bnr.and_then(|_| det_bnr.as_ref()?.near_wake());
+                        if let Some(peak) = wake_trace.observe(
+                            Instant::now(), condition, hit.is_some() || hit_bnr.is_some(),
+                            det.near_wake(), near_bnr,
+                        ) {
+                            e.listener.record_peak(peak);
+                        }
+                    } else {
+                        wake_trace = crate::wake::WakeTrace::default();
+                    }
+                    let hit = match (hit, hit_bnr) {
+                        (None, Some(h)) => {
+                            log::info!("Джарвис: слово «{}» услышано во втором канале (уверенность {:.2})", h.phrase, h.prob);
+                            Some(h)
+                        }
+                        (hit, _) => hit,
+                    };
+                    if hit.is_some()
+                        && let Some(d) = det_bnr.as_mut()
+                    {
+                        d.reset(); // второй канал не должен повторить то же слово
+                    }
                     let prob = det.last_prob();
                     e.listener.last_prob.store(prob.to_bits(), Ordering::Relaxed);
                     if training_enabled {
@@ -1575,33 +1755,80 @@ impl Engine {
                         batch.reset();
                     }
                     {
-                        let mut spot = e.phrase_spot.lock().unwrap();
-                        if let Some(sp) = spot.as_ref()
-                            && !sp.feed(&input)
-                        {
-                            *spot = None;
+                        let spot_pcm: &[i16] = if live.is_some() && !mic_muted { &clean } else { &raw };
+                        if !spot_pcm.is_empty() {
+                            let mut spot = e.phrase_spot.lock().unwrap();
+                            if let Some(sp) = spot.as_ref()
+                                && !sp.feed(spot_pcm)
+                            {
+                                *spot = None;
+                            }
+                        }
+                    }
+                    let playback_active = muted_input || playing_voice;
+                    let barge_enabled = e.store.voice_barge_in()
+                        && live.as_ref().is_some_and(|session| session.voice_barge_in());
+                    let closing = live.as_ref().is_some_and(|session| {
+                        session.dialog().close_after_reply_requested() || session.dialog().followups_blocked()
+                    });
+                    if let Some(v) = e.human_vad.get() {
+                        if live.is_some() && !mic_muted && !closing && !input_locked && !clean.is_empty() {
+                            v.feed_multi(&clean, if playback_active { None } else { multi.as_deref() });
+                        } else {
+                            v.idle();
+                        }
+                    }
+                    if let Some(v) = e.intonation.get() {
+                        if live.is_some() && !mic_muted && playback_active && barge_enabled && !closing {
+                            v.feed_multi(&raw, multi.as_deref());
+                        } else {
+                            v.idle();
                         }
                     }
                     if let Some(live) = live {
-                        let closing = live.dialog().close_after_reply_requested() || live.dialog().followups_blocked();
-                        let frame = if !closing
-                            && muted_input
-                            && e.store.voice_barge_in()
-                            && live.voice_barge_in()
-                        {
-                            gate.filter(&input, Instant::now())
-                        } else {
-                            let pending = gate.reset();
-                            if muted_input || closing {
-                                BargeFrame::Silence(pending + input.len())
-                            } else {
-                                if pending > 0 {
-                                    feed_silence(&*live, pending);
+                        if mic_muted {
+                            let _ = double_talk.reset();
+                            feed_silence(&*live, raw.len());
+                        } else if !clean.is_empty() {
+                            if closing {
+                                if let Some(s) = double_talk.reset() {
+                                    log::info!(
+                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",
+                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers
+                                    );
                                 }
-                                BargeFrame::Live
+                                feed_silence(&*live, clean.len());
+                            } else if playback_active {
+                                if barge_enabled {
+                                    if double_talk.observe(&clean, e.human_speaking(), proc_stats) {
+                                        log::info!(
+                                            "перебивание: голос поверх ответа (AEC3+NS, ERLE {:.1} дБ, задержка {} мс, эхо {:.0}→{:.0}{})",
+                                            proc_stats.erle_db,
+                                            proc_stats.delay_ms,
+                                            proc_stats.in_rms,
+                                            proc_stats.out_rms,
+                                            if e.human_speaking() { ", детектор речи" } else { "" }
+                                        );
+                                        live.dialog().confirmed_speech(Instant::now());
+                                        live.speech_onset();
+                                    }
+                                    // The detector can interrupt playback, but waiting for it
+                                    // must not erase the first consonant of a short command.
+                                    feed_voice(&*live, &clean, boost_db);
+                                } else {
+                                    let _ = double_talk.reset();
+                                    feed_silence(&*live, clean.len());
+                                }
+                            } else {
+                                if let Some(s) = double_talk.reset() {
+                                    log::info!(
+                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",
+                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers
+                                    );
+                                }
+                                feed_voice(&*live, &clean, boost_db);
                             }
-                        };
-                        frame.feed(&*live, &input, boost_db);
+                        }
                         // «Джарвис» (или слово другого ассистента) во время разговора — замолкает, слушает или переключается
                         if let Some(h) = hit {
                             let now = Instant::now();
@@ -1647,7 +1874,6 @@ impl Engine {
                         }
                         continue;
                     }
-                    gate.reset();
                     if busy {
                         continue;
                     }
@@ -1667,7 +1893,7 @@ impl Engine {
     /// Системное сообщение колонки: сразу локальный сигнал (без сети и ключей — подтверждение есть всегда),
     /// затем голосом. Озвучка голосом ассистента ещё не перенесена — пока говорит штатная Алиса.
     pub fn system_notice(&self, chime: &[i16], text: &str, alice_text: &str) {
-        if self.player.start(RATE).is_ok() {
+        if self.player.start_with_role(RATE, crate::bluetooth::AudioRole::SystemSound).is_ok() {
             let _ = self.player.write(&vec![0; RATE / 4]); // тракт просыпается
             let _ = self.player.write(chime);
             self.player.finish(Duration::from_secs(4));
@@ -1715,7 +1941,7 @@ impl Engine {
         );
         {
             let mut st = self.st.lock().unwrap();
-            if st.live.as_ref().is_some_and(|l| same(l, live)) {
+            if !self.mic.is_muted() && st.live.as_ref().is_some_and(|l| same(l, live)) {
                 st.pending_wake = Some(next);
                 st.aborted = true;
                 st.end_reason = Some("switch");
@@ -1731,7 +1957,7 @@ impl Engine {
     }
 
     fn on_named_spotter_wake(self: &Arc<Self>, wake_key: &str, source: &str, phrase: &str) {
-        if !self.store.wake_enabled() || self.recording_word.load(Ordering::Acquire) {
+        if self.alarm_blocks_voice() || !self.store.wake_enabled() || self.recording_word.load(Ordering::Acquire) {
             return;
         }
         if !crate::vqe_ctl::is_standalone_vqe() {
@@ -1794,6 +2020,279 @@ impl Engine {
         }
     }
 
+    fn local_reply_profile(&self) -> Option<Profile> {
+        let id = self.store.dialog_profile_id();
+        self.store.with(|s| match id.as_deref() {
+            Some(id) => s.profiles.iter().find(|p| p.id == id).cloned(),
+            None => Some(s.active_profile()),
+        })
+    }
+
+    /// Ответ на локальную команду. Выполненное действие — короткий звук, а время,
+    /// будильник или громкость уже показаны на экране. Ответ на вопрос и ошибку
+    /// произносит голос ассистента, к которому обратились.
+    fn speak_local(&self, answer: &str) {
+        if crate::offline_voice::confirmed_action(answer) {
+            match crate::sounds::alice_confirmation(true)
+                .filter(|_| self.store.with(|s| s.modes.alice_confirmations)) {
+                Some(sound) => {
+                    let sample = voice_preview::Sample { rate: sound.rate, pcm: sound.pcm, boost: 1.0 };
+                    if self.saying.swap(true, Ordering::AcqRel) { return; }
+                    let result = self.play_cached_say(&sample, self.speech_generation());
+                    self.saying.store(false, Ordering::Release);
+                    if let Err(e) = result && e != INTERRUPTED { self.earcon(true); }
+                }
+                None => self.earcon(true),
+            }
+            return;
+        }
+        let Some(profile) = self.local_reply_profile() else { self.earcon(true); return; };
+        let result = if let Some(sample) = self.cached_say_reply(&profile, answer) {
+            if self.saying.swap(true, Ordering::AcqRel) { return; }
+            self.refresh_smart_gain();
+            let result = self.play_cached_say(&sample, self.speech_generation());
+            self.saying.store(false, Ordering::Release);
+            result
+        } else {
+            self.say_aloud_with_profile(answer, Duration::from_secs(12), Some(&profile.id), false).map(|_| ())
+        };
+        if let Err(e) = result && e != INTERRUPTED { self.earcon(true); }
+    }
+
+    /// During ringing only, local VAD and RNNT can hear a duration without a wake word.
+    /// The fast stop detector remains available during decoding.
+    pub fn listen_during_ring(self:&Arc<Self>, item:&crate::timers::Item) {
+        if self.alarm_blocks_voice() || !crate::rnnt::available() {return}
+        let me=self.clone();
+        let id=item.id.clone();
+        let kind = item.kind;
+        let alarm=kind==crate::timers::Kind::Alarm;
+        let _=std::thread::Builder::new().name("ring-listen".into()).stack_size(512*1024).spawn(move || {
+            let current=||me.timers.ringing_item().is_some_and(|i|i.id==id && i.kind==kind);
+            let (sub,rx)=me.mic.subscribe(32);
+            let fresh=||crate::classic_voice::Capture::local(0.42,
+                f32::from_bits(me.input_bg_bits.load(Ordering::Relaxed)),me.store.mic_boost_db());
+            let mut capture=fresh();
+            let blocked=||me.mic.is_muted() || me.talking() || me.alarm_blocks_voice();
+            while current() {
+                let frame = match rx.recv_timeout(Duration::from_millis(150)) {
+                    Ok(frame) => frame,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => break,
+                };
+                if blocked() {capture=fresh();continue;}
+                let Some(pcm)=capture.feed_chunks(&frame).1.into_iter().next() else {continue};
+                if pcm.len()>16000*6 {continue}
+                let heard=me.rt.block_on(crate::rnnt::recognize(&me.data,&pcm));
+                while rx.try_recv().is_ok() {}
+                capture=fresh();
+                let Some(text)=heard else {continue};
+                if blocked() || !current() {continue}
+                let phrase=fastcmd::norm_text(&text);
+                if matches!(phrase.as_str(),"стоп"|"выключи будильник"|"отключи будильник"|"выключи таймер"|"останови таймер"|"выключи сигнал"|"отбой"|"хватит звенеть"|"останови будильник") {
+                    me.dismiss_timer("локальная команда остановки");
+                    break;
+                }
+                let Some(delay)=crate::timers::ringing_delay(&phrase) else {continue};
+                let cmd=if alarm {format!("отложи будильник на {delay} секунд")} else {format!("продли таймер на {delay} секунд")};
+                let Some(reply)=me.timers.handle_voice(&cmd,&me.store.now()) else {continue};
+                if me.timers.is_ringing() {continue}
+                me.stop_alarm_stream();
+                me.player.interrupt_now();
+                me.journal.note("таймер",&text,&reply);
+                me.speak_local(&reply);
+                break;
+            }
+            me.mic.unsubscribe(sub);
+        });
+    }
+
+    // The usual conversation receives the original buffered audio on a miss.
+    /// Отклик на слово сразу, как у Алисы. Локальное распознавание команды ждёт конца фразы или
+    /// тишины, а соединение с облачной моделью — сети; в шумной комнате или на медленном
+    /// интернете это секунды, и отклик не должен стоять за ними в очереди.
+    /// Распознаёт команду встроенной моделью параллельно с открытием разговора: модель и отклик
+    /// не ждут распознавателя. Если это команда колонки, выполняем её и отменяем разговор —
+    /// модель её не слышала, потому что звук ей отдаётся только после решения (`wait_for_local_turn`).
+    fn spawn_local_turn(self: &Arc<Self>, wake: String, epoch: u64, start: Instant, preroll: Vec<i16>) {
+        if !self.store.with(|s| s.modes.offline_speech) || !crate::rnnt::available() { return; }
+        {
+            let mut st = self.st.lock().unwrap();
+            st.local_turn = LocalTurn::Listening;
+            st.local_epoch = epoch;
+        }
+        let e = self.clone();
+        let spawned = std::thread::Builder::new().name("local-turn".into()).stack_size(512 * 1024).spawn(move || {
+            if e.local_command_turn(&wake, epoch, start, &preroll, true) {
+                e.claim_ha_phrase(epoch, false);
+            }
+            let mut st = e.st.lock().unwrap();
+            if st.local_epoch == epoch { st.local_turn = LocalTurn::Idle; }
+        });
+        if spawned.is_err() { self.st.lock().unwrap().local_turn = LocalTurn::Idle; }
+    }
+
+    /// Перед тем как отдать звук модели: дождаться решения распознавателя (не дольше 3 с от слова,
+    /// пока он слушает; выполнение уже распознанной команды дожидаемся).
+    fn wait_for_local_turn(&self, wake_at: Instant) {
+        loop {
+            {
+                let mut st = self.st.lock().unwrap();
+                match st.local_turn {
+                    LocalTurn::Idle | LocalTurn::Cut => break,
+                    _ if st.aborted => { st.local_turn = LocalTurn::Cut; break; }
+                    LocalTurn::Listening if wake_at.elapsed() >= Duration::from_secs(3) => {
+                        st.local_turn = LocalTurn::Cut;
+                        break;
+                    }
+                    LocalTurn::Deciding if wake_at.elapsed() >= Duration::from_secs(12) => break,
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn local_command_turn(self: &Arc<Self>, wake: &str, epoch: u64, start: Instant, preroll: &[i16], parallel: bool) -> bool {
+        let alarm = self.timers.is_ringing();
+        if !(alarm || self.store.with(|s|s.modes.offline_speech)) || !crate::rnnt::available() { return false; }
+        // Фразы сценариев HA ловит эта же модель: на Midi Vosk-сервер не нужен.
+        if !alarm { self.refresh_phrases(false); }
+        let cancelled = || self.mic.is_muted() || self.speech_generation() != epoch || {
+            let st=self.st.lock().unwrap();
+            st.aborted || st.phrase_claimed || st.local_turn == LocalTurn::Cut
+        };
+        let mut capture=crate::classic_voice::Capture::local(0.55,
+            f32::from_bits(self.input_bg_bits.load(Ordering::Relaxed)), self.store.mic_boost_db());
+        capture.seed_local(preroll);
+        let mut pos = 0;
+        let mut stream = None;
+        let mut candidate: Option<(usize, String)> = None;
+        let mut retried = false;
+        let text = loop {
+            if cancelled() { return !parallel; }
+            if start.elapsed()>Duration::from_secs(9)
+                || (!capture.in_speech() && start.elapsed()>Duration::from_millis(if alarm {2500} else {850})) { return false; }
+            let samples = {
+                let st = self.st.lock().unwrap();
+                let new = st.hold.get(pos..).unwrap_or_default().to_vec();
+                pos = st.hold.len();
+                new
+            };
+            if samples.is_empty() {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            let (_, finished) = capture.feed_chunks(&samples);
+            let final_audio = finished.first();
+            let (pcm, silence) = if let Some(full) = final_audio {
+                (full.as_slice(), 8960)
+            } else if let Some(audio) = capture.local_audio() {
+                audio
+            } else {
+                continue;
+            };
+            if let Some((end, text)) = &candidate {
+                if pcm.len().saturating_sub(silence) > *end {
+                    // More speech arrived during inference. Decode the whole
+                    // command again, only once and with the conservative gap.
+                    candidate = None;
+                    retried = true;
+                } else {
+                    let cmd = fastcmd::command_for_phrase(text, wake);
+                    let short = fastcmd::is_stop(&cmd) || crate::offline_voice::asks_time(&cmd);
+                    let gap = if short { 180 } else if text.is_empty() || fastcmd::unfinished(&cmd)
+                        || matches!(crate::timers::parse_voice_command(&cmd, &self.store.now()),
+                            Some(crate::timers::TimerCmd::Clarify(_) | crate::timers::TimerCmd::SetReminder { .. })) {
+                        550
+                    } else { 340 };
+                    if final_audio.is_some() || silence >= gap * 16 { break text.clone(); }
+                    continue;
+                }
+            }
+            if stream.is_none() {
+                stream = self.rt.block_on(crate::rnnt::Stream::start(&self.data));
+            }
+            let Some(active) = &mut stream else { return false; };
+            if self.rt.block_on(active.push(pcm)).is_none() { return false; }
+            if final_audio.is_none() && (retried || silence < 180 * 16) { continue; }
+            let result = self.rt.block_on(stream.take().unwrap().finish()).unwrap_or_default();
+            if final_audio.is_some() { break result; }
+            candidate = Some((pcm.len() - silence, result));
+        };
+        if cancelled() { return !parallel; }
+        if text.is_empty() { return false; }
+        if parallel {
+            let mut st = self.st.lock().unwrap();
+            if st.local_turn != LocalTurn::Listening || st.aborted { return false; }
+            st.local_turn = LocalTurn::Deciding;
+        }
+        let cmd=fastcmd::command_for_phrase(&text,wake);
+        if !alarm && crate::multiroom::house::matches(&cmd) {return false;}
+        if !alarm && let Some(home) = crate::home::get()
+            && let Some(scenario) = crate::home::scenarios::phrase_match(&home.scenarios(), &cmd)
+        {
+            if self.speech_epoch.load(Ordering::SeqCst) != epoch { return false; }
+            let result = home.run_scenario(&scenario.id, "локальная фраза");
+            self.iot_earcon(&cmd, result.is_ok());
+            return true;
+        }
+        if !alarm && let Some(phrase) = self.match_ha_phrase(&cmd) {
+            log::info!("Джарвис: «{text}» → сценарий HA, распознано на колонке");
+            self.execute_ha_phrase(&phrase, epoch);
+            return true;
+        }
+        if !alarm && let Some(reply) = crate::led::lamp_voice(&cmd) {
+            self.journal.note("подсветка",&text,&reply);
+            if reply.starts_with("На этой колонке нет") { self.speak_local(&reply); }
+            else { self.iot_earcon(&cmd,true); }
+            return true;
+        }
+        if !alarm && BUILTIN_PHRASES.contains(&crate::phrasespot::norm(&cmd).as_str()) {
+            self.execute_ha_phrase(&crate::phrasespot::norm(&cmd), epoch);
+            return true;
+        }
+        if !alarm && crate::offline_voice::asks_time(&cmd) {
+            self.timers.show_clock();
+            let now=self.store.now();
+            let reply=format!("Сейчас {:02}:{:02}.",now.hour(),now.minute());
+            self.journal.note("время",&text,&reply);
+            self.speak_local(&reply);
+            return true;
+        }
+        if fastcmd::is_stop(&cmd) {
+            if self.alarm_blocks_voice() { return true; }
+            if !self.dismiss_timer("локальная команда") { self.stop_voice("стоп"); }
+            return true;
+        }
+        let (local,now,button_only)=self.store.with(|s|(s.native_timers||s.standalone_no_alice,s.now(),s.alarm_button_only));
+        if (alarm || local) && let Some(reply)=self.timers.handle_voice_with(&cmd,&now,
+            if button_only {crate::timers::DismissMode::Button} else {crate::timers::DismissMode::Both}) {
+            if alarm && !self.timers.is_ringing() {
+                self.stop_alarm_stream();
+                self.player.interrupt_now();
+            }
+            self.journal.note("таймер", &text, &reply);
+            if !alarm || reply.starts_with("Продлил") || reply.starts_with("Отложил") { self.speak_local(&reply); }
+            return true;
+        }
+        if alarm {return false;}
+        if let Some(v)=crate::speakervol::parse_volume_command(&cmd) {
+            use crate::speakervol::{self as vol,VolumeAction};
+            match v {
+                VolumeAction::Step(d)=>if vol::claim_step(d){self.apply_volume_step(d)},
+                VolumeAction::Set(n)=>if vol::set_alice_volume(n).is_ok(){self.leds.flash_volume(n)},
+                VolumeAction::Mute(m)=>{let _=vol::set_mute(m);}
+            }
+            return true;
+        }
+        if let Some(reply)=self.rt.block_on(self.music.control(&self.host,&cmd)) {
+            self.journal.note("музыка",&text,&reply);
+            return true;
+        }
+        false
+    }
+
     fn run_music_transport(self: &Arc<Self>, op: &'static str, phrase: &str, source: &str) {
         let me = self.clone();
         let phrase_owned = phrase.to_owned();
@@ -1808,6 +2307,7 @@ impl Engine {
 
     /// Встроенный распознаватель услышал команду, пока Джарвис занят или звенит таймер/играет музыка.
     fn on_command(self: &Arc<Self>, phrase: &str) {
+        if self.mic.is_muted() { return; }
         if self.alarm_requires_button() {
             log::info!("команды: игнорирую «{phrase}» — будильник выключается только кнопкой паузы на колонке");
             return;
@@ -1821,7 +2321,7 @@ impl Engine {
         let allow_home = self.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
         match classify_spot_command_with(
             phrase,
-            talking,
+            talking || self.player.playing(),
             self.timers.is_ringing(),
             self.music_playing(),
             self.music.paused_recently(),
@@ -1919,6 +2419,11 @@ impl Engine {
                 }
             }
             SpotAction::Bluetooth(on) => {
+                // На Midi короткая модель путает «будильник» и «блютуз». Не обрываем
+                // диалог: полная расшифровка различит команды и сохранит управление Bluetooth.
+                if !on && self.timers.list().iter().any(|i| i.kind == crate::timers::Kind::Alarm && i.active()) {
+                    return;
+                }
                 // Только сразу после слова: иначе это может быть чужая речь или эхо ответа.
                 let fresh = self.st.lock().unwrap().last_wake.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
                 if !fresh {
@@ -2017,7 +2522,7 @@ impl Engine {
             crate::speakervol::voice_step(delta);
             self.leds.flash_volume(next);
         } else {
-            self.volume_button_feedback(crate::speakervol::step_volume(delta));
+            self.volume_step_feedback(crate::speakervol::step_volume(delta) as f64, delta);
         }
     }
 
@@ -2029,6 +2534,25 @@ impl Engine {
             !st.aborted && (st.busy || st.live.is_some())
         };
         talking || self.saying.load(Ordering::Relaxed) || self.player.playing()
+    }
+
+    /// Only affect the plugin gain. Alice manages its own focus and alarm
+    /// streams must keep their configured ramp.
+    pub fn duck_plugin_music(&self) -> bool {
+        self.ducks_music() || (!self.is_alarm_streaming()
+            && self.alice_interaction.lock().unwrap().active(Instant::now()))
+    }
+
+    fn observe_alice_interaction(&self, line: &str, now: Instant) {
+        let (wake, until) = {
+            let mut guard = self.alice_interaction.lock().unwrap();
+            let wake = guard.observe(line, now);
+            (wake, guard.until)
+        };
+        self.leds.set_alice_active(until);
+        if wake && self.talking() && !self.timers.is_ringing() && !self.is_alarm_streaming() {
+            self.end_chat("позвали Алису");
+        }
     }
 
     /// Начать разговор (по слову, по кнопке в настройках).
@@ -2060,6 +2584,19 @@ impl Engine {
         target_profile_id: Option<String>,
         target: Option<crate::plugins::wake_access::Target>,
     ) {
+        if self.mic.is_muted() {
+            return;
+        }
+        if crate::multiroom::house::in_call() {
+            if matches!(source, "слово" | "алиса" | "яндекс")
+                && !self.recording_word.load(Ordering::Acquire) {
+                let st = self.st.lock().unwrap();
+                let tail = st.ring.iter().skip(st.ring.len().saturating_sub(12_800)).copied().collect();
+                drop(st);
+                crate::multiroom::house::wake_answer(wake_phrase, tail);
+            }
+            return;
+        }
         if matches!(source, "слово" | "алиса" | "яндекс") && self.recording_word.load(Ordering::Acquire) {
             return;
         }
@@ -2067,7 +2604,13 @@ impl Engine {
             log::info!("Джарвис: активация «{source}» отклонена — будильник выключается только кнопкой паузы на колонке");
             return;
         }
-        if self.dismiss_timer(source) { return; }
+        // Дождаться самой команды: звенящий таймер можно продлить, будильник отложить.
+        if self.timers.ringing_item().is_some_and(|i| i.kind == crate::timers::Kind::Reminder)
+            && self.dismiss_timer(source) { return; }
+        let (smart, cap) = self.store.with(|s| (s.smart_speaker_volume, s.is_night().then_some(s.night.speaker * 10)));
+        if smart && !self.timers.is_ringing() {
+            std::thread::spawn(move || crate::mic_stats::apply_on_wake(cap));
+        }
         let wake_phrase = if wake_phrase.trim().is_empty() {
             self.listener.phrase()
         } else {
@@ -2080,14 +2623,16 @@ impl Engine {
                 .unwrap_or_else(|| s.active_profile());
             (p.id, p.name)
         });
-        let (clip, wake_at) = {
+        let (clip, wake_at, epoch) = {
             let mut st = self.st.lock().unwrap();
-            if st.busy || st.last_wake.is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) {
+            if self.mic.is_muted() || st.busy || st.last_wake.is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) {
                 return;
             }
             let now = Instant::now();
             st.busy = true;
+            st.cancel_signaled = false;
             st.dialog_profile_id = Some(resolved_profile_id.clone());
+            *self.last_profile.lock().unwrap() = Some(resolved_profile_id.clone());
             st.echo = EchoWindow::default();
             st.playback_started_at = None;
             st.playback_ends_at = None;
@@ -2095,9 +2640,12 @@ impl Engine {
             st.last_wake = Some(now);
             st.aborted = false;
             st.phrase_claimed = false;
+            st.local_turn = LocalTurn::Idle;
             st.hold.clear();
             st.holding = true;
-            (st.ring.make_contiguous().to_vec(), now)
+            // Reserve the epoch with the turn so mute can cancel it before the worker starts.
+            let epoch = self.speech_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            (st.ring.make_contiguous().to_vec(), now, epoch)
         };
         self.store.set_dialog_profile(Some(resolved_profile_id.clone()));
         self.leds.configure(&self.store.led_for());
@@ -2110,7 +2658,6 @@ impl Engine {
         }
         let by_word = matches!(source, "слово" | "алиса" | "яндекс");
         // хвост перед срабатыванием: фразу часто начинают говорить сразу за «Джарвис»
-        let epoch = self.speech_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         if by_word {
             self.start_phrase_spot(&clip[clip.len().saturating_sub(RATE / 4)..], epoch);
         }
@@ -2168,14 +2715,25 @@ impl Engine {
                 }
                 let mut guard = ConverseGuard { engine: &e, completed: false };
                 let preroll = if by_word { clip.clone() } else { vec![] };
-                let failure = if let Some(target) = target {
+                let pause = if !e.timers.is_ringing() {
+                    e.rt.block_on(e.music.pause_for_voice(&e.host))
+                } else { None };
+                let failure = if e.mic.is_muted() || e.st.lock().unwrap().aborted {
+                    None
+                } else if let Some(target) = target {
                     e.plugin_wake_turn(target, &clip, epoch);
                     None
+                } else if e.timers.is_ringing() && e.local_command_turn(&wake_phrase, epoch, wake_at, &preroll, false) {
+                    // Звонит будильник: «стоп»/«отложи» решает колонка, разговор не нужен.
+                    None
                 } else {
+                    // Распознаватель команд слушает параллельно: разговор и отклик не ждут его.
+                    if by_word { e.spawn_local_turn(wake_phrase.clone(), epoch, wake_at, preroll.clone()); }
                     e.converse(
                         source_label,
                         by_word,
                         sure,
+                        false,
                         preroll,
                         clip,
                         raw_clip,
@@ -2186,6 +2744,12 @@ impl Engine {
                         Some(resolved_profile_id),
                     )
                 };
+                if let Some(token) = pause
+                    && e.player.wait_released(Duration::from_millis(1500))
+                    && !e.player.playing() && !e.timers.is_ringing()
+                {
+                    e.rt.block_on(e.music.resume_if_voice_paused(&e.host, &token));
+                }
                 guard.completed = true;
                 *e.phrase_spot.lock().unwrap() = None;
                 let queued = {
@@ -2213,7 +2777,7 @@ impl Engine {
                 if !e.saying.load(Ordering::Relaxed) {
                     e.leds.set(Mode::Off);
                 }
-                if let Some(failure) = failure && queued.is_none() {
+                if let Some(failure) = failure && queued.is_none() && !e.mic.is_muted() {
                     e.announce_voice_failure(failure);
                 }
                 if let Some(pw) = queued {
@@ -2268,11 +2832,14 @@ impl Engine {
             if p.web_search {
                 text += " Используй Google Search, если просят поискать или нужны актуальные сведения. Если поиск ничего не нашёл, скажи об этом.";
             }
+            if !p.is_classic() && !p.gemini_agent_id.trim().is_empty() {
+                text += " Если вопрос требует глубокого исследования, аналитики или работы подключённого агента Gemini, передай задачу инструменту ask_gemini_agent и кратко озвучь результат своими словами.";
+            }
         }
         if include_memory {
             match &self.tools.memory {
-                // общая память разговора: у всех ассистентов, переживает перезапуск
-                Some(m) => text += &crate::memory::instructions(m, p.engine == "chatgpt"),
+                Some(m) => text += &crate::memory::instructions(
+                    &m.scoped(s.memory.separate.then_some(p.id.as_str())), p.engine == "chatgpt"),
                 None => {
                     let h = self.journal.history();
                     if !h.is_empty() {
@@ -2306,6 +2873,9 @@ impl Engine {
 
     fn voice_instructions_with_wake(&self, s: &Settings, p: &Profile, phrase: &str) -> String {
         let mut out = self.instructions_with_wake(s, p, phrase);
+        if crate::multiroom::house::linked(){
+            out.push_str("\nКоманды «передай Маше», «позвони Паше», таймеры и напоминания для другой колонки выполняет локально Джарвис. Не делегируй их и не сообщай об успехе сам. Telegram используй для отправки только по прямой просьбе именно про Telegram.");
+        }
         if p.engine == "chatgpt" && !p.is_classic() {
             out += rules::CHATGPT_LIVE_DELEGATION_RULES;
         }
@@ -2330,9 +2900,9 @@ impl Engine {
         })
     }
 
-    fn chat_thread(&self) -> String {
+    fn chat_thread(&self, scope: Option<&str>) -> String {
         if let Some(m) = &self.tools.memory {
-            return m.thread();
+            return m.scoped(scope).thread();
         }
         std::fs::read(self.data.join("chatgpt-chat.json"))
             .ok()
@@ -2396,16 +2966,18 @@ impl Engine {
                 },
             );
         }
+        let dot = p.engine == "chatgpt" && !p.chatgpt_dot_id.is_empty();
         chatgpt::ChatGptSession::open(
             &self.rt,
             chatgpt::Open {
+                dot_id: if dot { p.chatgpt_dot_id.clone() } else { String::new() },
                 host: self.host.clone(),
                 voice: p.voice.clone(),
-                thread: self.chat_thread().into(),
-                instructions: self.voice_instructions_with_wake(s, p, phrase),
-                brain: Some(self.brain(p)),
+                thread: if dot { serde_json::Value::Null } else { self.chat_thread(s.memory.separate.then_some(p.id.as_str())).into() },
+                instructions: if dot { String::new() } else { self.voice_instructions_with_wake(s, p, phrase) },
+                brain: (!dot).then(|| self.brain(p)),
                 journal: self.journal.clone(),
-                memory: self.tools.memory.clone(),
+                memory: self.tools.memory.as_ref().map(|m| m.scoped(s.memory.separate.then_some(p.id.as_str()))),
                 proxy: Some(self.proxy.clone()),
             },
         )
@@ -2450,13 +3022,18 @@ impl Engine {
         Ok(())
     }
 
+    pub fn system_cue(&self, kind: crate::sounds::Sound) {
+        if self.timers.is_ringing() || self.store.with(|s| s.dnd()) { return; }
+        self.cues.submit(&self.rt, self.data.clone(), kind, None);
+    }
+
     pub fn play_sound(&self, kind: crate::sounds::Sound) {
         if kind == crate::sounds::Sound::Timer {
             self.play_timer_chime(None);
             return;
         }
         let s = crate::sounds::load(kind, crate::sounds::NATIVE_RATE);
-        if self.player.start(s.rate).is_ok() {
+        if self.player.start_with_role(s.rate, crate::bluetooth::AudioRole::SystemSound).is_ok() {
             self.player.set_direct(s.native);
             let _ = self.player.write(&vec![0; s.rate / 10]);
             for chunk in s.pcm.chunks((s.rate / 5).max(1)) {
@@ -2470,8 +3047,9 @@ impl Engine {
     }
 
     pub fn play_timer_chime(&self, ramp: Option<&Arc<AlarmRampHandle>>) {
+        // A stock alarm plays the device's timer sound. Only the volume ramp differs.
         let s = crate::sounds::load(crate::sounds::Sound::Timer, crate::sounds::NATIVE_RATE);
-        if self.player.start(s.rate).is_ok() {
+        if self.player.start_with_role(s.rate, crate::bluetooth::AudioRole::SystemSound).is_ok() {
             self.player
                 .set_direct(s.native || ramp.is_some_and(|r| r.hw_ramp()));
             let _ = self.player.write(&vec![0; s.rate / 10]);
@@ -2810,10 +3388,11 @@ impl Engine {
                     }
                 } else {
                     let s = crate::sounds::load(crate::sounds::Sound::Timer, crate::sounds::NATIVE_RATE);
-                    if e.player.start(s.rate).is_ok() {
+                    if e.player.start_with_role(s.rate, crate::bluetooth::AudioRole::SystemSound).is_ok() {
                         e.player.set_direct(s.native);
                         let _ = e.player.write(&vec![0; s.rate / 10]);
                         let chunk_len = (s.rate / 20).max(1);
+                        let mut preview = Vec::with_capacity(chunk_len);
                         for chunk in s.pcm.chunks(chunk_len) {
                             if !e.alarm_preview.load(Ordering::Acquire)
                                 || e.talking()
@@ -2822,7 +3401,8 @@ impl Engine {
                                 e.player.stop(true);
                                 break;
                             }
-                            if e.player.write(chunk).is_err() {
+                            scale_pcm_into(chunk, 0.25, &mut preview);
+                            if e.player.write(&preview).is_err() {
                                 break;
                             }
                             std::thread::sleep(Duration::from_millis(45));
@@ -2848,10 +3428,10 @@ impl Engine {
     }
 
     fn play_direct_sound(&self, s: &crate::sounds::DecodedSound, label: &str) {
-        if let Err(e) = self.player.start(s.rate) {
+        if let Err(e) = self.player.start_with_role(s.rate, crate::bluetooth::AudioRole::SystemSound) {
             log::warn!("wifi_ap: не удалось запустить плеер для {label} ({e}) — повторяю через 1.2 с");
             std::thread::sleep(Duration::from_millis(1200));
-            if let Err(e2) = self.player.start(s.rate) {
+            if let Err(e2) = self.player.start_with_role(s.rate, crate::bluetooth::AudioRole::SystemSound) {
                 log::warn!("wifi_ap: повторный запуск плеера для {label} не удался: {e2}");
                 return;
             }
@@ -2897,25 +3477,31 @@ impl Engine {
         self.play_wifi_prompt(crate::sounds::WifiPrompt::Ok);
     }
 
-    pub fn volume_button_feedback(&self, level: i64) {
-        self.leds.flash_volume(level);
-        let data = self.data.clone();
-        self.rt.spawn_blocking(move || {
-            static VOLUME_CLICK: Mutex<()> = Mutex::new(());
-            let Ok(_playing) = VOLUME_CLICK.try_lock() else { return };
-            let sound = crate::sounds::load(crate::sounds::Sound::Volume, crate::sounds::NATIVE_RATE);
-            // ALSA mixes this short cue independently of music and speech.
-            let player = Player::new(&data, Box::new(|| 50), Box::new(|| 1.0));
-            if player.start(sound.rate).is_err() { return; }
-            player.set_direct(sound.native);
-            let _ = player.write(&vec![0; sound.rate / 20]);
-            if player.write(&sound.pcm).is_ok() { player.finish(Duration::from_secs(2)); }
-            else { player.stop(true); }
-        });
+    /// Шаг кнопкой всегда обновляет индикацию. В тихом режиме сигнал отключён.
+    pub fn volume_step_feedback(&self, level: f64, dir: i64) {
+        self.leds.flash_volume_step(level, dir);
+        if self.store.with(|s| s.dnd()) { return; }
+        self.cues.submit(&self.rt, self.data.clone(), crate::sounds::Sound::volume_step(dir), Some((level, dir)));
     }
 
     pub fn play_scenario_sound(&self, id: &str, volume: u8) -> Result<(), String> {
         let sound = crate::sounds::scenario_sound(&self.data, id)?;
+        self.play_short_sound(&sound, volume)
+    }
+
+    pub fn preview_system_sound(&self, kind: crate::sounds::Sound) -> Result<(), String> {
+        let sound = crate::sounds::load(kind, crate::sounds::NATIVE_RATE);
+        if matches!(kind, crate::sounds::Sound::Volume | crate::sounds::Sound::VolumeDown) {
+            // The amplifier can still be waking up when a short click ends.
+            let mut pcm = vec![0; sound.rate / 10];
+            pcm.extend_from_slice(&sound.pcm);
+            pcm.resize(pcm.len() + sound.rate / 12, 0);
+            return self.play_short_sound(&crate::sounds::DecodedSound { pcm, rate: sound.rate, native: sound.native }, 100);
+        }
+        self.play_short_sound(&sound, 100)
+    }
+
+    fn play_short_sound(&self, sound: &crate::sounds::DecodedSound, volume: u8) -> Result<(), String> {
         if self.talking() || self.player.playing() || self.timers.is_ringing()
             || self.saying.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err()
         {
@@ -2923,9 +3509,10 @@ impl Engine {
         }
         let epoch = self.speech_epoch.load(Ordering::Acquire);
         let result = (|| {
-            self.player.start(sound.rate).map_err(|e| e.to_string())?;
-            self.player.set_direct(true);
-            for chunk in sound.pcm.chunks(sound.rate / 10) {
+            self.player.start_with_role(sound.rate, crate::bluetooth::AudioRole::SystemSound).map_err(|e| e.to_string())?;
+            self.player.set_direct(sound.native);
+            let pcm = crate::sounds::system::short_pcm(sound);
+            for chunk in pcm.chunks(sound.rate / 10) {
                 if self.speech_epoch.load(Ordering::Acquire) != epoch {
                     return Err(INTERRUPTED.into());
                 }
@@ -2940,6 +3527,12 @@ impl Engine {
     }
 
     pub fn iot_earcon(&self, cmd: &str, ok: bool) {
+        if ok && self.store.with(|s| s.modes.alice_confirmations)
+            && let Some(s) = crate::sounds::alice_confirmation(false) {
+            let sample = voice_preview::Sample { rate: s.rate, pcm: s.pcm, boost: 1.0 };
+            let _ = self.play_cached_say(&sample, self.speech_generation());
+            return;
+        }
         let kind = if ok { crate::sounds::iot_sound_for(cmd) } else { crate::sounds::Sound::Error };
         self.play_sound(kind);
     }
@@ -3002,12 +3595,14 @@ impl Engine {
                 impl Drop for SpeakingGuard<'_> {
                     fn drop(&mut self) {
                         self.0.error_speaking.store(false, Ordering::SeqCst);
+                        self.0.leds.set_alice_active(self.0.alice_interaction.lock().unwrap().until);
                     }
                 }
                 let _guard = SpeakingGuard(&engine);
                 if engine.speech_epoch.load(Ordering::SeqCst) != epoch || engine.talking() {
                     return;
                 }
+                engine.leds.set_alice_active(Some(Instant::now() + Duration::from_secs(15)));
                 log::info!("диагностика Алисой: «{phrase}»");
                 if let Err(err) = alice::vocalize(&phrase, Duration::from_secs(15), || {
                     engine.speech_epoch.load(Ordering::SeqCst) != epoch || engine.talking()
@@ -3028,6 +3623,7 @@ impl Engine {
         source: String,
         by_word: bool,
         sure: bool,
+        cue_played: bool,
         preroll: Vec<i16>,
         clip: Vec<i16>,
         raw_clip: Vec<i16>,
@@ -3212,13 +3808,15 @@ impl Engine {
                 self.leds.set(Mode::Thinking); // соединяюсь с моделью — бегущий огонёк
                 emit_dialog_event_for(&self.host, "dialog.thinking", &p, serde_json::json!({}));
             }
+            let session_from = opening_at.elapsed();
             let x = self.new_session_with_wake(&s, &p, &wake_phrase);
+            let session_done = opening_at.elapsed();
             *active_session.lock().unwrap() = Some(Arc::downgrade(&x));
             // Отклик («Угу», «Да?») играет сразу, как только после слова короткая тишина, а не после
             // окна быстрых фраз Vosk (раньше это стоило 0.7 с). Слитную фразу не перебиваем.
-            let mut reply_played = false;
+            let mut reply_played = cue_played;
             // «Мгновенно» — звук вместе с кольцом, даже если фраза слитная.
-            if by_word && sure && s.wake_reply_enabled
+            if by_word && sure && !cue_played && s.wake_reply_enabled
                 && let Some(cue) = self.wake_cue(&s, &p)
                 && if s.wake_reply_instant {
                     !self.st.lock().unwrap().aborted
@@ -3226,10 +3824,20 @@ impl Engine {
                     self.quiet_after_wake(opening_at, wake_reply::FOLLOW_ON_GAP)
                 }
             {
+                let cue_at = opening_at.elapsed();
+                if cue_at > Duration::from_millis(600) {
+                    log::info!(
+                        "отклик задержан: до сессии {:.2} с, сессия {:.2} с, выбор и тишина {:.2} с",
+                        session_from.as_secs_f64(),
+                        (session_done - session_from).as_secs_f64(),
+                        (cue_at - session_done).as_secs_f64()
+                    );
+                }
                 self.play_wake_cue(&cue, &p.engine, opening_at);
                 reply_played = true;
             }
             if by_word {
+                self.wait_for_local_turn(opening_at);
                 self.wait_for_local_phrase(opening_at);
             }
             let (_, init_stats) = {
@@ -3263,7 +3871,11 @@ impl Engine {
             if self.st.lock().unwrap().aborted {
                 return Err(None);
             }
-            let ready_timeout = Duration::from_secs(if p.engine == "chatgpt" && self.store.with(|s| s.chatgpt_auto_switch) { 45 } else if matches!(p.engine.as_str(), "gemini" | "eleven_realtime") { 25 } else { 12 });
+            let ready_timeout = match p.engine.as_str() {
+                "chatgpt" => crate::chatgpt::READY_TIMEOUT,
+                "gemini" | "eleven_realtime" => Duration::from_secs(25),
+                _ => Duration::from_secs(12),
+            };
             if let Err(e) = x.ready(ready_timeout) {
                 if self.st.lock().unwrap().aborted {
                     return Err(None);
@@ -3307,8 +3919,10 @@ impl Engine {
                 let st = self.st.lock().unwrap();
                 (st.aborted, st.end_reason)
             };
+            // Команду выполнила колонка: её ответ («Сейчас 12:30», звук умного дома) не обрываем.
+            if end_reason != Some("command") { self.player.stop(true); }
+            self.player.wait_released(Duration::from_millis(1500));
             events.ended(if aborted { end_reason.unwrap_or("stop") } else { "error" });
-            self.player.stop(true);
             close(&sess);
             return failure;
         }
@@ -3323,12 +3937,14 @@ impl Engine {
             let waiting_for_audio = matches!(&received, Err(RecvTimeoutError::Timeout));
             if x.dialog().take_stop_all() {
                 self.stop_voice("голосовая команда «стоп»");
+                self.player.wait_released(Duration::from_millis(1500));
                 events.ended("stop");
                 return None;
             }
             match received {
                 Err(RecvTimeoutError::Disconnected) => {
                     self.player.stop(true);
+                    self.player.wait_released(Duration::from_millis(1500));
                     let (st_aborted, st_end_reason) = {
                         let st = self.st.lock().unwrap();
                         (st.aborted, st.end_reason)
@@ -3342,6 +3958,7 @@ impl Engine {
                         } else {
                             st_end_reason.unwrap_or("stop")
                         };
+                        if reason == "stop" { self.cancel_listening(); }
                         events.ended(reason);
                         x.dialog().finish_turn("");
                         close(&sess);
@@ -3378,19 +3995,18 @@ impl Engine {
                         if !self.player.playing() && is_loud {
                             let _ = self.start_voice(&*x); // после перебивания плеер был остановлен
                         }
-                        let wrote = self.player.write_live(&pcm).is_ok();
+                        // Cloud audio arrives in bursts. Quiet packets are speech too:
+                        // the intercom's catch-up heuristic would cut them out of the timeline.
+                        let wrote = self.player.write(&pcm).is_ok();
                         if wrote {
                             let now = Instant::now();
-                            if p.engine == "gemini" || p.is_classic() {
-                                self.st.lock().unwrap().echo.played(now, &pcm, x.rate());
-                            }
+                            let mut st = self.st.lock().unwrap();
+                            st.echo.played(now, &pcm, x.rate());
                             if is_loud {
-                                let mut st = self.st.lock().unwrap();
                                 if !speaking || st.playback_started_at.is_none() {
                                     st.playback_started_at = Some(now);
                                 }
-                                let chunk_dur = Duration::from_secs_f64(pcm.len() as f64 / x.rate().max(1) as f64);
-                                st.playback_ends_at = Some(st.playback_ends_at.map_or(now, |end| end.max(now)) + chunk_dur);
+                                st.playback_ends_at = st.echo.queued_until;
                             }
                         }
                         if is_loud {
@@ -3432,12 +4048,12 @@ impl Engine {
                 if speaking {
                     let muted = self.st.lock().unwrap().echo.muted(Instant::now());
                     log::info!(
-                        "разговор: модель сама замолчала — услышала перебивание (микрофон в этот момент {})",
-                        if muted { "закрыт от эха" } else { "открыт" }
+                        "разговор: перебивание, сброс очереди ответа (защита от эха {})",
+                        if muted { "активна" } else { "неактивна" }
                     );
                 }
                 while out.try_recv().is_ok(){}
-                self.player.stop(true);
+                self.player.interrupt_now();
                 let mut st = self.st.lock().unwrap();
                 st.echo.stopped_with_tail(Instant::now(), INTERRUPT_ECHO_TAIL);
                 st.playback_started_at = None;
@@ -3452,14 +4068,16 @@ impl Engine {
             }
             if x.dialog().close_requested() || stop_session_flag.load(Ordering::SeqCst) {
                 let is_stop = x.dialog().stop_requested() || stop_session_flag.load(Ordering::SeqCst);
+                self.player.stop(true);
+                self.player.wait_released(Duration::from_millis(1500));
                 if is_stop {
                     log::info!("разговор: остановлен по просьбе пользователя");
+                    self.cancel_listening();
                     events.ended("stop");
                 } else {
                     log::info!("разговор: музыка включена — закрываю разговор");
                     events.ended("command");
                 }
-                self.player.stop(true);
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
@@ -3479,8 +4097,9 @@ impl Engine {
                     || armed.elapsed() >= Duration::from_secs(20)
                 {
                     log::info!("разговор: завершён после подтверждения инструмента");
-                    events.ended("command");
                     self.player.finish(Duration::from_secs(3));
+                    self.player.wait_released(Duration::from_millis(1500));
+                    events.ended("command");
                     x.dialog().finish_turn("");
                     close(&sess);
                     return None;
@@ -3513,8 +4132,9 @@ impl Engine {
                 (st.aborted || !st.live.as_ref().is_some_and(|l| same(l, &x)), st.end_reason)
             };
             if stopped {
-                events.ended(end_reason.unwrap_or("stop"));
                 self.player.stop(true);
+                self.player.wait_released(Duration::from_millis(1500));
+                events.ended(end_reason.unwrap_or("stop"));
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
@@ -3546,8 +4166,9 @@ impl Engine {
                 last_voice.map(|t| t.elapsed()),
             ) {
                 log::info!("разговор: нет ответа модели — закрываю сессию");
-                events.ended("error");
                 self.player.stop(true);
+                self.player.wait_released(Duration::from_millis(1500));
+                events.ended("error");
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
@@ -3559,8 +4180,10 @@ impl Engine {
                 && !x.dialog().heard_input_since(opening_at)
             {
                 log::info!("Джарвис: ложное срабатывание (никто ничего не сказал) — молчу");
-                events.ended("false_wake");
                 self.player.stop(true);
+                self.player.wait_released(Duration::from_millis(1500));
+                self.cancel_listening();
+                events.ended("false_wake");
                 x.dialog().annotate("ложное срабатывание", "");
                 x.dialog().finish_turn("");
                 close(&sess);
@@ -3584,7 +4207,9 @@ impl Engine {
                     pre_checked_text.clone_from(&text);
                     let local_timers = self.store.with(|st| st.native_timers || st.standalone_no_alice);
                     let is_local_vol = crate::speakervol::parse_volume_command(&command).is_some();
-                    let should_pre_mute = is_stop
+                    let should_pre_mute = crate::multiroom::house::matches(&command)
+                        || self.tools.local_vacuum_room(&command)
+                        || crate::led_scene::lamp_command(&command).is_some() || is_stop
                         || set_alarm_music
                         || (question.is_none()
                             && ((!local_timers && schedule == fastcmd::AliceSchedule::Ready)
@@ -3592,7 +4217,7 @@ impl Engine {
                                 || is_local_vol
                                 || (local_timers && self.timers.matches_voice(&command, &self.store.now()))));
                     if should_pre_mute {
-                        if !pre_muted {
+                        if !pre_muted || !x.dialog().muted() {
                             x.dialog().mute();
                             self.player.stop(true);
                             pre_muted = true;
@@ -3603,18 +4228,27 @@ impl Engine {
                     }
                 }
                 let quiet_for = self.st.lock().unwrap().last_loud.map(|time| time.elapsed()).unwrap_or(Duration::MAX);
-                if command_settled_ex(schedule, is_stop, x.dialog().user_finalized(), since, quiet_for) {
+                let finalized = x.dialog().user_finalized();
+                let dictating = crate::multiroom::house::dictating(&command);
+                let settled = if dictating {
+                    note_settled(finalized, since, quiet_for)
+                } else {
+                    command_settled_ex(schedule, is_stop, finalized, since, quiet_for)
+                };
+                x.dialog().hold_dictation(id, dictating && !settled);
+                if settled {
                     checked = id;
                     checked_text.clone_from(&text);
-                    if !is_stop && x.dialog().tool_called_on_turn(id) {
+                    let local = self.tools.speaker_handles(&command);
+                    if !is_stop && !local && x.dialog().tool_called_on_turn(id) {
                         if pre_muted {
                             x.dialog().unmute();
                             pre_muted = false;
                         }
-                    } else if let Some(question) = question {
+                    } else if let Some(question) = question.filter(|_| !local) {
                         pre_muted = false;
                         x.dialog().annotate("уточнение", question);
-                        x.dialog().finish_turn("");
+                        x.dialog().finish_for_readback();
                         x.dialog().unmute();
                         if let Err(error) = x.say(question) {
                             log::info!("уточнение команды: {error}");
@@ -3628,6 +4262,8 @@ impl Engine {
                                 }
                             }
                             HandleResult::Done => {
+                                self.player.wait_released(Duration::from_millis(1500));
+                                if x.dialog().stop_requested() { self.cancel_listening(); }
                                 events.ended(if x.dialog().stop_requested() { "stop" } else { "command" });
                                 close(&sess);
                                 {
@@ -3637,6 +4273,14 @@ impl Engine {
                                     st.playback_ends_at = None;
                                 }
                                 return None;
+                            }
+                            HandleResult::Clarify(question) => {
+                                // Keep listening for the missing time or subject.
+                                pre_muted = false;
+                                x.dialog().unmute();
+                                if let Err(error) = x.say(&question) {
+                                    log::info!("уточнение расписания: {error}");
+                                }
                             }
                             HandleResult::DoneSay(answer) => {
                                 let (aborted, end_reason) = {
@@ -3649,6 +4293,8 @@ impl Engine {
                                     (aborted, reason)
                                 };
                                 if aborted {
+                                    self.player.stop(true);
+                                    self.player.wait_released(Duration::from_millis(1500));
                                     events.ended(end_reason.unwrap_or("stop"));
                                     close(&sess);
                                     return None;
@@ -3682,6 +4328,7 @@ impl Engine {
                                             "command"
                                         }
                                     };
+                                    self.player.wait_released(Duration::from_millis(1500));
                                     events.ended(end_reason);
                                     return None;
                                 }
@@ -3715,6 +4362,7 @@ impl Engine {
                                         "command"
                                     }
                                 };
+                                self.player.wait_released(Duration::from_millis(1500));
                                 events.ended(end_reason);
                                 return None;
                             }
@@ -3729,15 +4377,22 @@ impl Engine {
             // Gemini and Classic signal turn completion. Some other engines only supply audio.
             let reply_finished = reply_complete || (p.engine != "gemini" && !p.is_classic());
             let single_reply_finished = p.single_reply && reply_finished && waiting_for_audio && !speaking && !working
+                && !x.dialog().awaiting_tool_reply()
                 && single_reply_drained(reply_complete, last_voice.map(|at| at.elapsed()));
             if single_reply_finished || (!speaking && x.dialog().idle(idle)) {
-                if single_reply_finished {
+                self.player.finish(Duration::from_secs(3));
+                // Older external players use this log line as their release signal.
+                if !self.player.wait_released(Duration::from_millis(1500)) || self.player.playing() {
+                    log::warn!("разговор: голосовой выход ещё занят");
+                } else if single_reply_finished {
                     log::info!("разговор: один ответ — снова жду слово активации");
                 } else {
                     log::info!("разговор: тишина {idle:.0} с — окончен");
                 }
+                if !single_reply_finished && !answered && !user_spoke {
+                    self.cancel_listening();
+                }
                 events.ended(if single_reply_finished { "single_reply" } else { "idle" });
-                self.player.finish(Duration::from_secs(3));
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
@@ -3766,12 +4421,21 @@ impl Engine {
             self.player.stop(true);
         };
         let note = |route: &str, answer: &str| {
-            x.dialog().annotate(route, answer);
             if x.dialog().turn_text().is_empty() {
                 x.dialog().set_text(text);
             }
-            x.dialog().finish_turn("");
+            x.dialog().annotate(route, answer);
+            if answer.is_empty() { x.dialog().finish_turn(""); }
+            else { x.dialog().finish_for_readback(); }
         };
+        if crate::multiroom::house::matches(&cmd) {
+            quiet();
+            if let Some(answer)=self.rt.block_on(crate::multiroom::house::command_with_transcript(&cmd, text)){
+                note("колонки",&answer);
+                if answer.ends_with('?') { return HandleResult::Clarify(answer); }
+                return HandleResult::DoneSay(answer);
+            }
+        }
         if fastcmd::is_stop(&cmd) {
             if self.alarm_requires_button() {
                 x.dialog().mute();
@@ -3808,6 +4472,17 @@ impl Engine {
             note(&id, &answer);
             return HandleResult::DoneSay(answer);
         }
+        // «включи ночник», «включи лава-лампу», «зажги свечу» — до умного дома, иначе «лампу» уйдёт туда
+        if let Some(answer) = crate::led::lamp_voice(&cmd) {
+            quiet();
+            log::info!("Джарвис: «{text}» → подсветка ({from})");
+            note("подсветка", &answer);
+            if x.dialog().user_turns() == 1 && !answer.starts_with("На этой колонке нет") {
+                self.iot_earcon(&cmd, true);
+                return HandleResult::Done;
+            }
+            return HandleResult::DoneSay(answer);
+        }
         if crate::music::is_set_current_track_as_alarm(&cmd) {
             let answer = self.rt.block_on(crate::music::set_current_track_as_default_alarm(
                 &self.music,
@@ -3819,6 +4494,49 @@ impl Engine {
             log::info!("Джарвис: «{text}» → будильник по умолчанию ({from})");
             note("будильник", &answer);
             return HandleResult::DoneSay(answer);
+        }
+        let s_snap = self.store.get();
+        if crate::offline_voice::asks_time(&cmd) && !self.timers.is_ringing() {
+            self.timers.show_clock();
+        }
+        if s_snap.native_timers || s_snap.standalone_no_alice || self.timers.is_ringing() {
+            let now = s_snap.now();
+            let was_ringing = self.timers.is_ringing();
+            let default_dismiss = if s_snap.alarm_button_only {
+                crate::timers::DismissMode::Button
+            } else {
+                crate::timers::DismissMode::Both
+            };
+            if self.timers.matches_voice(&cmd,&now) && x.dialog().claim_local_schedule()
+                && let Some(answer) = self.timers.handle_voice_with(&cmd, &now, default_dismiss) {
+                if was_ringing && self.alarm_blocks_voice() {
+                    x.dialog().mute();
+                    log::info!("Джарвис: «{text}» → таймеры ({from})");
+                    note("таймер", &answer);
+                    return HandleResult::Done;
+                }
+                quiet();
+                if was_ringing && !self.timers.is_ringing() {
+                    self.stop_alarm_stream();
+                    self.player.interrupt_now();
+                    self.leds.set(Mode::Off);
+                }
+                log::info!("Джарвис: «{text}» → таймеры ({from})");
+                note("таймер", &answer);
+                if was_ringing && !self.timers.is_ringing() && !answer.starts_with("Продлил") && !answer.starts_with("Отложил") {
+                    return HandleResult::Done;
+                }
+                return HandleResult::DoneSay(answer);
+            }
+        }
+        // A named room must use the saved HA binding. Do this before music
+        // providers or a generic "start vacuum" command can consume the phrase.
+        if self.tools.local_vacuum_room(&cmd) {
+            quiet();
+            if let Some(answer) = self.rt.block_on(self.tools.ha_vacuum(&cmd)) {
+                note("Home Assistant", &answer);
+                return HandleResult::DoneSay(answer);
+            }
         }
         if fastcmd::youtube_request(&cmd)
             || (crate::music::parse_play_intent(&cmd).is_some()
@@ -3884,42 +4602,15 @@ impl Engine {
             note("Bluetooth", &answer);
             return HandleResult::DoneSay(answer);
         }
-        let s_snap = self.store.get();
-        if s_snap.native_timers || s_snap.standalone_no_alice {
-            let now = s_snap.now();
-            let was_ringing = self.timers.is_ringing();
-            let default_dismiss = if s_snap.alarm_button_only {
-                crate::timers::DismissMode::Button
-            } else {
-                crate::timers::DismissMode::Both
-            };
-            if let Some(answer) = self.timers.handle_voice_with(&cmd, &now, default_dismiss) {
-                if was_ringing && self.alarm_blocks_voice() {
-                    x.dialog().mute();
-                    log::info!("Джарвис: «{text}» → таймеры ({from})");
-                    note("таймер", &answer);
-                    return HandleResult::Done;
-                }
-                quiet();
-                if was_ringing && !self.timers.is_ringing() {
-                    self.stop_alarm_stream();
-                    self.player.interrupt_now();
-                    self.leds.set(Mode::Off);
-                }
-                log::info!("Джарвис: «{text}» → таймеры ({from})");
-                note("таймер", &answer);
-                if was_ringing && !self.timers.is_ringing() {
-                    return HandleResult::Done;
-                }
-                return HandleResult::DoneSay(answer);
-            }
-        }
         if let Some(va) = crate::speakervol::parse_volume_command(&cmd) {
             quiet();
+            let cue = crate::sounds::Sound::for_volume_action(va);
             match va {
                 crate::speakervol::VolumeAction::Mute(m) => {
-                    let _ = crate::speakervol::set_mute(m);
-                    self.leds.set_muted(m);
+                    if let Err(error) = crate::speakervol::set_mute(m) {
+                        log::warn!("громкость: не удалось переключить звук: {error}");
+                        return HandleResult::DoneSay("Не удалось переключить звук.".into());
+                    }
                 }
                 crate::speakervol::VolumeAction::Set(lvl) => {
                     if let Err(error) = crate::speakervol::set_alice_volume(lvl) {
@@ -3942,7 +4633,7 @@ impl Engine {
                 }
             }
             note("громкость", "");
-            self.play_sound(crate::sounds::Sound::Volume);
+            self.play_sound(cue);
             return HandleResult::Done;
         }
         if let Some(matched) = self.match_ha_phrase(&cmd) {
@@ -4130,6 +4821,7 @@ impl Engine {
             chatgpt::ChatGptSession::open(
                 &self.rt,
                 chatgpt::Open {
+                    dot_id: String::new(),
                     host: self.host.clone(),
                     voice: p.voice.clone(),
                     thread: serde_json::Value::Null,
@@ -4291,6 +4983,18 @@ impl Engine {
         if !force && self.cached_ha_phrase(profile, trimmed).is_some() {
             return Ok(true);
         }
+        let sample = self.render_phrase(profile, trimmed, limit)?;
+        let path = self.ha_phrase_cache_path(profile, trimmed)
+            .ok_or_else(|| "Недопустимая длина фразы для кеша".to_string())?;
+        let dir = path.parent().ok_or_else(|| "Неверный путь кеша".to_string())?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        crate::settings::write_atomic(&path, &sample.encode(), 0o600).map_err(|e| e.to_string())?;
+        let keep = self.pinned_ha_phrase_files();
+        voice_preview::prune_keeping(dir, &path, &keep, HA_PHRASE_CACHE_BUDGET);
+        Ok(false)
+    }
+
+    fn render_phrase(&self,profile:&Profile,trimmed:&str,limit:Duration)->Result<voice_preview::Sample,String>{
         let s = self.store.get();
         if profile.is_classic() && profile.effective_tts_engine() == "none" {
             return Err("У выбранного ассистента отключена озвучка".into());
@@ -4325,14 +5029,57 @@ impl Engine {
         if !valid_say_sample(&sample, HA_PHRASE_MAX_MS) {
             return Err("Записанная фраза вышла пустой или длиннее 20 секунд".into());
         }
-        let path = self.ha_phrase_cache_path(profile, trimmed)
-            .ok_or_else(|| "Недопустимая длина фразы для кеша".to_string())?;
-        let dir = path.parent().ok_or_else(|| "Неверный путь кеша".to_string())?;
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        crate::settings::write_atomic(&path, &sample.encode(), 0o600).map_err(|e| e.to_string())?;
-        let keep = self.pinned_ha_phrase_files();
-        voice_preview::prune_keeping(dir, &path, &keep, HA_PHRASE_CACHE_BUDGET);
-        Ok(false)
+        Ok(sample)
+    }
+
+    pub(crate) fn outgoing_note(&self,text:&str)->Result<Vec<u8>,String>{
+        self.assistant_phrase(text)
+    }
+    /// Служебная фраза (звонки) голосом активного ассистента, только из кеша.
+    pub(crate) fn cached_assistant_phrase(&self, text: &str) -> Option<Vec<u8>> {
+        let p = self.store.with(|s| s.active_profile());
+        self.cached_ha_phrase(&p, text).map(|s| s.encode())
+    }
+    /// Служебная фраза голосом активного ассистента: из кеша или синтез с сохранением,
+    /// чтобы в следующий раз она звучала сразу.
+    pub(crate) fn assistant_phrase(&self, text: &str) -> Result<Vec<u8>, String> {
+        if let Some(bytes) = self.cached_assistant_phrase(text) {
+            return Ok(bytes);
+        }
+        let p = self.store.with(|s| s.active_profile());
+        self.synthesize_ha_phrase(&p, text, false, Duration::from_secs(20))?;
+        self.cached_assistant_phrase(text).ok_or_else(|| "Фраза не сохранилась в кеш".into())
+    }
+    pub(crate) fn call_announcement(&self, audio: Vec<u8>, ringing: impl Fn() -> bool) -> bool {
+        let Some(sample) = voice_preview::Sample::decode(&audio) else { return false };
+        if !valid_say_sample(&sample, 10_000) { return false; }
+        if !ringing()||self.talking()||self.timers.is_ringing()||self.player.playing()||self.player.start(sample.rate).is_err(){return false}
+        self.player.set_boost(sample.boost);
+        // Give the output device time to wake up before the first syllable.
+        if self.player.write(&vec![0; sample.rate / 10]).is_err() {
+            self.player.interrupt_now();
+            return false;
+        }
+        let start=Instant::now();
+        for (i,b) in sample.pcm.chunks(sample.rate/50).enumerate(){
+            if self.timers.is_ringing(){return false}
+            if !ringing() || self.player.write(b).is_err(){self.player.interrupt_now();return false}
+            if let Some(wait)=Duration::from_millis(20*(i as u64+1)).checked_sub(start.elapsed()){std::thread::sleep(wait)}
+        }
+        self.player.finish_checked(Duration::from_secs(1)).is_ok()
+    }
+    pub(crate) fn note_busy(&self) -> bool {
+        self.talking() || self.timers.is_ringing() || self.store.with(|s| s.dnd())
+            || crate::multiroom::house::on_call() || self.saying.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn incoming_note(&self,bytes:&[u8],started:tokio::sync::oneshot::Sender<()>)->Result<(),String>{
+        let sample=voice_preview::Sample::decode(bytes).filter(|s|valid_say_sample(s,HA_PHRASE_MAX_MS))
+            .ok_or("Некорректная запись")?;
+        if self.note_busy() || self.saying.swap(true,Ordering::AcqRel) { return Err("Колонка занята".into()); }
+        let result=self.play_sample(&sample,self.speech_generation(),Some(started));
+        self.saying.store(false,Ordering::Release);
+        result
     }
 
     /// Произнести готовый текст голосом выбранного или активного ассистента.
@@ -4410,10 +5157,11 @@ impl Engine {
             return None;
         }
         let key_profile = say_cache_key_profile(profile);
+        let key = format!("say-cache/v1/{trimmed}");
         Some(
             self.data
                 .join("say-cache")
-                .join(voice_preview::stable_sample_name(&key_profile, &format!("say-cache/v1/{trimmed}"))),
+                .join(voice_preview::stable_sample_name(&key_profile, &key)),
         )
     }
 
@@ -4441,6 +5189,10 @@ impl Engine {
     }
 
     fn play_cached_say(&self, sample: &voice_preview::Sample, epoch: u64) -> Result<(), String> {
+        self.play_sample(sample,epoch,None)
+    }
+
+    fn play_sample(&self,sample:&voice_preview::Sample,epoch:u64,mut started:Option<tokio::sync::oneshot::Sender<()>>)->Result<(),String>{
         if self.speech_epoch.load(Ordering::SeqCst) != epoch {
             return Err(INTERRUPTED.into());
         }
@@ -4458,10 +5210,11 @@ impl Engine {
                 self.player.stop(true);
                 return Err(INTERRUPTED.into());
             }
-            if self.player.write(chunk).is_err() && !self.player.playing() {
+            if self.player.write(chunk).is_err() && (started.is_some() || !self.player.playing()) {
                 self.player.stop(true);
                 return Err(INTERRUPTED.into());
             }
+            if let Some(tx)=started.take(){let _=tx.send(());}
             self.leds.level(peak(chunk) / 9000.0);
             sent += chunk.len();
             let target = Duration::from_secs_f64(sent as f64 / sample.rate as f64)
@@ -4674,10 +5427,9 @@ impl Engine {
 
     /// Прервать разговор и поставить активную музыку на паузу (голосовая команда «стоп»).
     pub fn stop_voice(&self, reason: &str) {
+        if self.alarm_blocks_voice() { return; }
+        self.music.cancel_voice_resume();
         self.end_chat(reason);
-        if self.alarm_blocks_voice() && self.is_alarm_streaming() {
-            return;
-        }
         let (music, host) = (self.music.clone(), self.host.clone());
         self.rt.spawn(async move { music.pause_all(&host).await; });
     }
@@ -4958,7 +5710,39 @@ impl Engine {
         self.speech_epoch.load(Ordering::Acquire)
     }
 
+    fn cancel_cue(&self) {
+        if self.store.with(|s| s.wake_reply_enabled && s.wake_reply_sound == "alice") {
+            self.system_cue(crate::sounds::Sound::SpotterCancel);
+        }
+    }
+
+    fn cancel_listening(&self) {
+        if self.st.lock().unwrap().claim_cancel() { self.cancel_cue(); }
+    }
+
+    /// One cancellation path for physical switches, momentary keys and Home Assistant.
+    pub fn set_mic_muted(&self, muted: bool) {
+        self.mic.set_muted(muted);
+        if muted {
+            let active = {
+                let mut st = self.st.lock().unwrap();
+                st.pending_wake = None;
+                st.hold.clear();
+                st.holding = false;
+                st.ring.clear();
+                (st.busy && !st.aborted) || st.live.is_some() || self.saying.load(Ordering::Relaxed)
+            };
+            self.reset_wake.store(true, Ordering::Relaxed);
+            if active {
+                self.end_chat("микрофон выключен");
+            }
+        }
+        self.leds.set_muted(muted);
+    }
+
     pub fn end_chat(&self, reason: &str) {
+        let alice = reason.to_lowercase().contains("алис");
+        let allow_cue = !self.timers.is_ringing() && !alice;
         self.speech_epoch.fetch_add(1, Ordering::SeqCst);
         self.speech_notify.notify_waiters();
         self.stop_alarm_preview();
@@ -4970,18 +5754,20 @@ impl Engine {
         if self.error_speaking.load(Ordering::Relaxed) {
             std::thread::spawn(alice::cancel_vocalize);
         }
-        let sess = {
+        let (sess, cancel_cue) = {
             let mut st = self.st.lock().unwrap();
+            let cue = allow_cue && st.claim_cancel();
             let sess = st.live.take();
             if st.busy || sess.is_some() {
                 st.aborted = true;
-                st.end_reason = Some(if reason.to_lowercase().contains("алис") { "alice" } else { "stop" });
+                st.end_reason = Some(if alice { "alice" } else { "stop" });
             }
             if sess.is_none() && st.busy {
                 log::info!("Джарвис: остановлен до начала разговора ({reason})");
             }
-            sess
+            (sess, cue)
         };
+        if cancel_cue { self.cancel_cue(); }
         if let Some(sess) = sess {
             log::info!("Джарвис: разговор прерван ({reason})");
             sess.dialog().mute();
@@ -5009,13 +5795,12 @@ impl Engine {
                 if is_jarvis_alice_log(line) {
                     *last_jarvis_req.lock().unwrap() = Some(Instant::now());
                 }
-                if line.contains("onPhraseSpotted") && line.contains("alice_capability") && e.talking() {
-                    e.end_chat("позвали Алису");
-                    let _ = e.rt.block_on(e.music.call(&e.host, "stop", serde_json::Value::Null));
-                }
+                e.observe_alice_interaction(line, Instant::now());
                 if line.contains("Toggle play/pause") {
                     if e.timers.is_ringing() {
-                        let _ = e.dismiss_timer_button("кнопка");
+                        // Alice logs the same transport frame for voice and button.
+                        // Only the input-device handler can prove a physical press.
+                        if !e.alarm_blocks_voice() { let _ = e.dismiss_timer_button("кнопка"); }
                     } else {
                         e.rt.block_on(e.music.pause_button(&e.host));
                     }
@@ -5068,6 +5853,40 @@ impl Engine {
     }
 }
 
+// Never synthesize pause/resume here. The user can stop, change tracks or
+// start a different provider while Alice is handling a smart-home command.
+#[derive(Default)]
+struct AliceInteraction {
+    until: Option<Instant>,
+}
+
+impl AliceInteraction {
+    fn active(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+
+    fn observe(&mut self, line: &str, now: Instant) -> bool {
+        if line.contains("alice_capability") {
+            if line.contains("onPhraseSpotted") {
+                // Older firmware can omit the terminal event.
+                self.until = Some(now + Duration::from_secs(10));
+                return true;
+            }
+            if line.contains("onVoiceInteractionTimeoutExpired") || line.contains("onVoiceInteractionFinished") {
+                self.until = None;
+                return false;
+            }
+        }
+        if self.active(now) && line.contains("Parsed frames=[") && !is_jarvis_alice_log(line) {
+            // Allow time for the spoken acknowledgement. Player commands
+            // have their own transport path below.
+            self.until = if parse_alice_player_frame(line).is_some() { None }
+                else { Some(now + Duration::from_secs(2)) };
+        }
+        false
+    }
+}
+
 const VOICE_MUSIC_DEDUPE: Duration = Duration::from_millis(1500);
 const ALICE_SELF_REQ_WINDOW: Duration = Duration::from_secs(2);
 
@@ -5106,6 +5925,7 @@ enum HandleResult {
     Pass,
     Done,
     DoneSay(String),
+    Clarify(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5160,21 +5980,20 @@ fn classify_spot_command_with(
 ) -> SpotAction {
     let w = phrase.to_lowercase().replace('ё', "е");
     let has = |s: &str| w.contains(s);
-    if timer_ringing
-        && (fastcmd::is_stop_all(phrase)
-            || fastcmd::is_stop(phrase)
-            || has("стоп")
-            || has("хватит")
-            || has("пауза")
-            || has("тихо")
-            || has("выключ")
-            || has("отмен")
-            || has("убер")
-            || has("замолч")
-            || has("заткн")
-            || has("отбой"))
-    {
-        return SpotAction::DismissTimer;
+    if timer_ringing {
+        let norm = fastcmd::norm_text(phrase);
+        let cmd = norm.trim_start_matches("джарвис ").trim_end_matches(" пожалуйста");
+        if fastcmd::is_stop_all(cmd) || fastcmd::is_stop(cmd)
+            || matches!(cmd, "стоп" | "хватит" | "пауза" | "тихо" | "отбой" | "выключи" | "отключи" |
+                "останови" | "отмени" | "убери" | "замолчи" | "заткнись" | "хватит звенеть")
+            || matches!(cmd.split_once(' '), Some(("выключи" | "отключи" | "останови" | "отмени" | "убери",
+                "таймер" | "будильник" | "сигнал" | "звонок" | "блютуз")))
+        {
+            return SpotAction::DismissTimer;
+        }
+    }
+    if timer_ringing && !matches!(w.as_str(),"громче"|"тише") {
+        return SpotAction::Ignore;
     }
     if talking && let Some(on) = crate::bluetooth::parse_bt_command(phrase) {
         return SpotAction::Bluetooth(on);
@@ -5255,6 +6074,9 @@ pub fn alarm_software_gain(elapsed_s: f64, fade_in_s: u16, hw_ramp: bool) -> f64
         return 1.0;
     }
     let e = if elapsed_s.is_finite() { elapsed_s.max(0.0) } else { 0.0 };
+    if !hw_ramp && fade_in_s == crate::timers::GENTLE_RAMP_S {
+        return (crate::speakervol::alarm_ramp_level(e,fade_in_s,10)/10.0).powi(2);
+    }
     let t = if hw_ramp {
         // Основное плавное нарастание идёт по ALSA Master (0% → цель); здесь только короткий мягкий старт от нуля.
         let intro = (f64::from(fade_in_s) * 0.1).clamp(0.5, 2.0);
@@ -5371,11 +6193,11 @@ mod tests {
         let half_second = vec![1500; 12_000];
         echo.played(now, &half_second, 24_000);
         echo.played(now + ms(10), &half_second, 24_000);
-        assert!(echo.muted(now + ms(1790)));
-        assert!(!echo.muted(now + ms(1801)));
+        assert!(echo.muted(now + ms(1240)));
+        assert!(!echo.muted(now + ms(1251)));
         echo.stopped(now + ms(300));
-        assert!(echo.muted(now + ms(1099)));
-        assert!(!echo.muted(now + ms(1101)));
+        assert!(echo.muted(now + ms(549)));
+        assert!(!echo.muted(now + ms(551)));
     }
 
     #[cfg(feature = "lua")]
@@ -5549,6 +6371,32 @@ mod tests {
     }
 
     #[test]
+    fn gemini_hears_the_whole_wake_word() {
+        let rate = super::RATE;
+        let noise = |n: usize| (0..n).map(|i| [30i16, -25, 40, -35][i % 4]).collect::<Vec<i16>>();
+        let speech = |n: usize| (0..n).map(|i| if i % 40 < 20 { 2500i16 } else { -2500 }).collect::<Vec<i16>>();
+        // тишина, «Джарвис» 0,7 с, сразу «вы…» 0,3 с до срабатывания
+        let mut clip = noise(rate * 2);
+        clip.extend(speech(rate));
+        let tail = super::wake_word_tail(&clip);
+        assert!(tail >= rate && tail <= rate + rate / 10, "{tail}");
+        // слово сказали сразу после другой фразы без паузы — берём 1,5 с
+        let busy = speech(rate * 3);
+        assert_eq!(super::wake_word_tail(&busy), rate * 3 / 2);
+        // пауза совсем рядом со срабатыванием — не меньше 0,8 с
+        let mut late = noise(rate * 2);
+        late.extend(speech(rate / 2));
+        late.extend(noise(rate / 5));
+        late.extend(speech(rate / 5));
+        assert_eq!(super::wake_word_tail(&late), rate / 2 + rate / 5 + rate / 5 + 3 * rate / 50);
+        // очень длинная речь перед словом — не дальше 2 с
+        let mut long = noise(rate / 2);
+        long.extend(speech(rate * 5 / 2));
+        assert_eq!(super::wake_word_tail(&long), rate * 3 / 2);
+        assert_eq!(super::wake_word_tail(&speech(rate / 2)), rate / 2);
+    }
+
+    #[test]
     fn no_wake_reply_feeds_engine_preroll_tail_and_full_hold_in_order() {
         let opening_at = std::time::Instant::now();
         let preroll: Vec<i16> = (0..super::RATE * 2).map(|i| (i % 1000) as i16).collect();
@@ -5556,7 +6404,7 @@ mod tests {
 
         for (engine, expected_preroll) in [
             ("chatgpt", super::RATE / 4),
-            ("gemini", super::RATE * 4 / 5),
+            ("gemini", super::RATE * 3 / 2),
             ("openai", preroll.len()),
         ] {
             let mut st = super::St {
@@ -5830,6 +6678,8 @@ mod tests {
         assert_eq!(classify_spot_command("выключи свет", false, true, true), SpotAction::Ignore);
 
         // Звонящий таймер/будильник имеет высший приоритет даже когда музыка/разговор
+        assert_eq!(classify_spot_command_with("выключи свет", false, true, false, false, true), SpotAction::Ignore);
+        assert_eq!(classify_spot_command_with("останови будильник", false, true, false, false, false), SpotAction::DismissTimer);
         assert_eq!(classify_spot_command_with("стоп", false, true, false, false, false), SpotAction::DismissTimer);
         assert_eq!(classify_spot_command_with("стоп", false, false, false, false, true), SpotAction::StopAll);
         assert_eq!(classify_spot_command_with("хватит", false, true, false, false, false), SpotAction::DismissTimer);
@@ -5866,60 +6716,81 @@ mod tests {
     }
 
     #[test]
-    fn barge_gate_ignores_own_echo_and_lets_owner_through() {
-        use super::{BargeFrame, BargeGate};
-        let tone = |amp: f64| -> Vec<i16> { (0..320).map(|i| ((i as f64 * 0.3).sin() * amp) as i16).collect() };
-        use std::time::{Duration, Instant};
-        let mut gate = BargeGate::default();
-        let mut t = Instant::now();
-        // Ответ Джарвиса: эхо гуляет 600–1500 RMS-ish — шлюз закрыт.
-        for i in 0..100 {
-            let amp = if i % 10 < 5 { 900.0 } else { 2000.0 };
-            assert!(matches!(gate.filter(&tone(amp), t), BargeFrame::Silence(320)), "эхо прошло на кадре {i}");
-            t += Duration::from_millis(20);
+    fn full_duplex_voice_processor_cancels_echo_and_detects_double_talk() {
+        let total = 450 * 160;
+        let mut render = Vec::with_capacity(total);
+        let mut capture = Vec::with_capacity(total);
+        for i in 0..total {
+            let t = i as f32 / super::RATE as f32;
+            let env = (0.5 + 0.5 * (t * 4.0 * std::f32::consts::TAU).sin()).powf(0.8);
+            let spk = (5200.0
+                * env
+                * ((t * 190.0 * std::f32::consts::TAU).sin()
+                    + 0.4 * (t * 380.0 * std::f32::consts::TAU).sin())) as i16;
+            render.push(spk);
         }
-        // Подтверждённое начало речи отдаётся целиком, включая первый кадр.
-        let mut expected = Vec::new();
-        for amp in [6500.0, 7000.0, 8000.0] {
-            let frame = tone(amp);
-            expected.extend_from_slice(&frame);
-            assert!(matches!(gate.filter(&frame, t), BargeFrame::Pending));
-            t += Duration::from_millis(20);
+        for i in 0..total {
+            let echo = if i >= 640 {
+                render[i - 640] as f32 * 0.35
+                    + render.get(i.saturating_sub(960)).copied().unwrap_or(0) as f32 * 0.14
+            } else {
+                0.0
+            };
+            let talk = if i >= 48_000 {
+                let t = (i - 48_000) as f32 / super::RATE as f32;
+                let w = t * 135.0 * std::f32::consts::TAU;
+                1400.0
+                    * (w.sin()
+                        + 0.65 * (2.0 * w).sin()
+                        + 0.42 * (3.0 * w).sin()
+                        + 0.25 * (4.0 * w).sin())
+            } else {
+                0.0
+            };
+            capture.push((echo + talk).clamp(-32767.0, 32767.0) as i16);
         }
-        let last = tone(9000.0);
-        expected.extend_from_slice(&last);
-        assert!(matches!(gate.filter(&last, t), BargeFrame::Onset(samples) if samples == expected));
-        t += Duration::from_millis(20);
-        assert!(matches!(gate.filter(&tone(300.0), t), BargeFrame::Live));
-        t += Duration::from_millis(400);
-        assert!(matches!(gate.filter(&tone(300.0), t), BargeFrame::Live));
-        t += Duration::from_millis(500);
-        assert!(matches!(gate.filter(&tone(300.0), t), BargeFrame::Silence(320)));
-        assert_eq!(gate.reset(), 0);
-        assert!(matches!(gate.filter(&tone(9000.0), t), BargeFrame::Silence(320)));
+
+        let mut vp = super::VoiceProcessor::new();
+        let mut det = super::voice_input::DoubleTalkDetector::default();
+        let mut clean = Vec::new();
+        let mut triggered_idx = None;
+        let mut max_out = 0.0f32;
+        let mut last_stats = super::CaptureStats::default();
+        for (idx, (r, c)) in render.chunks_exact(160).zip(capture.chunks_exact(160)).enumerate() {
+            vp.feed_render(r);
+            let stats = vp.process_capture(c, &mut clean, true);
+            last_stats = stats;
+            if (60..300).contains(&idx) {
+                assert!(
+                    !det.observe(&clean, true, stats),
+                    "echo triggered false barge-in at {idx}: {stats:?}"
+                );
+            } else if idx >= 300 {
+                max_out = max_out.max(stats.out_rms);
+                if det.observe(&clean, true, stats) {
+                    triggered_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+        let hit = triggered_idx.unwrap_or_else(|| {
+            panic!("near-end speech during echo did not trigger: max_out={max_out:.1}, floor={:.1}, last={last_stats:?}", det.floor())
+        });
+        assert!(hit <= 345, "double-talk too slow: frame {hit}");
     }
 
     #[test]
-    fn barge_gate_drops_echo_spikes_and_clears_an_unconfirmed_onset() {
-        use super::{BargeFrame, BargeGate};
-        use std::time::{Duration, Instant};
-        let mut gate = BargeGate::default();
-        let mut t = Instant::now();
-        for _ in 0..18 {
-            assert!(matches!(gate.filter(&[424; 320], t), BargeFrame::Silence(320)));
-            t += Duration::from_millis(20);
-        }
-        // Замер с колонки: 1692 RMS на фоне 424 раньше открывали шлюз на 850 мс.
-        assert!(matches!(gate.filter(&[1692; 320], t), BargeFrame::Pending));
-        t += Duration::from_millis(20);
-        assert!(matches!(gate.filter(&[424; 320], t), BargeFrame::Silence(640)));
-        t += Duration::from_millis(20);
-        assert!(matches!(gate.filter(&[1692; 320], t), BargeFrame::Silence(320)));
-        t += Duration::from_millis(20);
-        assert!(matches!(gate.filter(&[3000; 320], t), BargeFrame::Pending));
-        assert_eq!(gate.reset(), 320);
-        assert_eq!(gate.reset(), 0);
-        assert!(matches!(gate.filter(&[424; 320], t), BargeFrame::Silence(320)));
+    fn echo_window_stays_short_and_clears_on_interrupt() {
+        let now = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mut window = super::EchoWindow::default();
+        let half_second = vec![1500; 12_000];
+        window.played(now, &half_second, 24_000);
+        assert!(window.muted(now + ms(740)));
+        assert!(!window.muted(now + ms(751)));
+        window.stopped_with_tail(now + ms(100), super::INTERRUPT_ECHO_TAIL);
+        assert!(window.muted(now + ms(219)));
+        assert!(!window.muted(now + ms(221)));
     }
 
     #[tokio::test]
@@ -5986,6 +6857,8 @@ mod tests {
         assert!(!engine.alarm_blocks_button());
         assert!(!engine.dismiss_timer("стоп"));
         engine.on_command("стоп");
+        engine.on_command("джарвис стоп");
+        engine.stop_voice("Джарвис, стоп");
         engine.begin_wake("слово", 0.99, None, None);
         engine.end_chat("стоп");
         assert!(timers.is_ringing());
@@ -6201,6 +7074,16 @@ mod tests {
     }
 
     #[test]
+    fn dictation_waits_for_a_second_sentence() {
+        let ms = super::Duration::from_millis;
+        assert!(!super::note_settled(true, ms(350), ms(350)));
+        assert!(!super::note_settled(true, ms(1500), ms(180)));
+        assert!(!super::note_settled(false, ms(950), ms(1200)));
+        assert!(super::note_settled(true, ms(950), ms(1200)));
+        assert!(super::note_settled(false, ms(1500), ms(1500)));
+    }
+
+    #[test]
     fn command_settled_ex_accelerates_finalized_transcripts() {
         use super::{Duration, command_settled_ex, fastcmd::AliceSchedule::{None as SchedNone, Pending, Ready}};
         let ms = Duration::from_millis;
@@ -6223,6 +7106,47 @@ mod tests {
         assert!(!busy.accept(true, t0 + ms(80)));
         assert!(!busy.accept(false, t0 + ms(230))); // only 150ms since stale loud at 80ms
         assert!(busy.accept(true, t0 + ms(270))); // >=220ms from start and >=180ms since 80ms
+    }
+
+    #[tokio::test]
+    async fn mute_aborts_opening_or_live_dialog_and_drops_queued_wake() {
+        for live in [false, true] {
+            let dir = std::env::temp_dir().join(format!("jarvis-mute-{}", crate::settings::rand_hex(6)));
+            std::fs::create_dir_all(&dir).unwrap();
+            let e = new_test_engine(&dir);
+            let session = SpySession::new(std::time::Instant::now());
+            {
+                let mut st = e.st.lock().unwrap();
+                st.busy = true;
+                st.holding = !live;
+                st.hold.push(1);
+                st.ring.push_back(2);
+                if live {
+                    st.live = Some(session.clone());
+                }
+                st.pending_wake = Some(super::PendingWake {
+                    source: "слово".into(), phrase: "Джарвис".into(), prob: 1.0, profile_id: None,
+                });
+            }
+            let before = e.speech_generation();
+            e.set_mic_muted(true);
+            assert!(e.mic.is_muted());
+            assert!(!e.actively_talking());
+            assert_ne!(before, e.speech_generation());
+            if live { assert!(session.dialog.muted()); }
+            {
+                let mut st = e.st.lock().unwrap();
+                assert!(st.aborted && st.live.is_none() && st.pending_wake.is_none());
+                assert!(!st.holding && st.hold.is_empty() && st.ring.is_empty());
+                st.busy = false;
+                st.aborted = false;
+            }
+            e.trigger("кнопка", 1.0);
+            assert!(!e.talking());
+            e.set_mic_muted(false);
+            assert!(!e.mic.is_muted() && !e.talking());
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]
@@ -6398,6 +7322,7 @@ mod tests {
         let s = sess.clone();
         tokio::task::spawn_blocking(move || {
             eng.leds.set(super::Mode::Listening);
+            s.dialog().on_user_final("поставь таймер на 5 секунд");
             let res = eng.handle(&s, "поставь таймер на 5 секунд", "модель");
             assert_eq!(res, super::HandleResult::DoneSay("Хорошо, 5 секунд, отсчёт пошёл.".into()));
             assert_eq!(eng.leds.phase(), super::Mode::Listening);
@@ -6407,8 +7332,13 @@ mod tests {
             assert!(eng.timers.check_due(now.timestamp().as_second(), &now).is_some());
             assert!(eng.timers.is_ringing());
             eng.leds.set(super::Mode::Listening);
+            // A second utterance on the same connection must release the first command's claim.
+            s.dialog().on_user_final("выключи таймер");
             let dismiss = eng.handle(&s, "выключи таймер", "модель");
             assert_eq!(dismiss, super::HandleResult::Done);
+            // The late provider tool must not also cancel the other, still pending timer.
+            assert!(!s.dialog().claim_cloud_schedule(r#"{"action":"cancel","kind":"timer"}"#.into()));
+            assert_eq!(eng.timers.list().len(), 1);
             assert!(!eng.timers.is_ringing());
             assert_eq!(eng.leds.phase(), super::Mode::Off);
         }).await.unwrap();
@@ -6571,6 +7501,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn cancellation_cue_can_be_claimed_once_before_the_session_opens() {
+        let mut st = super::St::default();
+        assert!(!st.claim_cancel());
+        st.busy = true;
+        assert!(st.claim_cancel());
+        assert!(!st.claim_cancel());
+        st.cancel_signaled = false;
+        st.aborted = true;
+        assert!(!st.claim_cancel());
+    }
+
     #[tokio::test]
     async fn actively_talking_distinguishes_aborted_busy_sessions() {
         let dir = std::env::temp_dir().join(format!("jarvis-acttalk-{}", crate::settings::rand_hex(6)));
@@ -6622,6 +7564,45 @@ mod tests {
         );
         assert_eq!(engine.match_ha_phrase("выключи свет в коридоре"), None);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn alice_focus_is_bounded_even_if_the_terminal_event_is_lost() {
+        let now = std::time::Instant::now();
+        let mut focus = super::AliceInteraction::default();
+        for line in ["onPhraseSpotted", "[alice_capability] onPhraseSpotterBegin", "Parsed frames=[home]"] {
+            assert!(!focus.observe(line, now));
+            assert!(!focus.active(now));
+        }
+        let wake = "[alice_capability] onPhraseSpotted";
+        assert!(focus.observe(wake, now));
+        assert!(focus.active(now));
+        assert!(!focus.active(now + std::time::Duration::from_secs(11)));
+        assert!(focus.observe(wake, now));
+        focus.observe("[alice_capability] onVoiceInteractionTimeoutExpired", now);
+        assert!(!focus.active(now));
+        assert!(focus.observe(wake, now));
+        focus.observe("Parsed frames=[personal_assistant.scenarios.player.pause]", now);
+        assert!(!focus.active(now));
+    }
+
+    #[tokio::test]
+    async fn alice_smart_home_yields_chat_without_stopping_or_restarting_music() {
+        let dir = std::env::temp_dir().join(format!("jarvis-alice-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        engine.st.lock().unwrap().busy = true;
+        let now = std::time::Instant::now();
+        engine.observe_alice_interaction("[alice_capability] onPhraseSpotted", now);
+        assert!(!engine.actively_talking());
+        assert!(!engine.ducks_music());
+        assert!(engine.duck_plugin_music());
+        engine.observe_alice_interaction("Parsed frames=[personal_assistant.scenarios.smart_home]", now);
+        assert!(engine.alice_interaction.lock().unwrap().active(now + std::time::Duration::from_secs(1)));
+        assert!(!engine.alice_interaction.lock().unwrap().active(now + std::time::Duration::from_secs(3)));
+        engine.observe_alice_interaction("[alice_capability] onVoiceInteractionFinished", now);
+        assert!(!engine.duck_plugin_music());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -6790,4 +7771,23 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// Звук шага громкости: синус 60 мс с мягкой атакой и затуханием.
+/// Высота тона растёт с громкостью (0..10), направление шага даёт лёгкий подъём или спуск тона.
+pub fn volume_tick(level: f64, dir: i64, rate: usize) -> Vec<i16> {
+    let len = rate * 60 / 1000;
+    let base = 620.0 * 2f64.powf(level.clamp(0.0, 10.0) / 10.0);
+    let glide = match dir.signum() { 1 => 0.08, -1 => -0.08, _ => 0.0 };
+    let mut phase = 0.0f64;
+    (0..len)
+        .map(|i| {
+            let t = i as f64 / rate as f64;
+            let x = i as f64 / len as f64;
+            phase += 2.0 * std::f64::consts::PI * base * (1.0 + glide * x) / rate as f64;
+            let attack = (t / 0.004).min(1.0);
+            let release = (-t / 0.018).exp() * (1.0 - x).min(1.0);
+            (phase.sin() * attack * release * 0.32 * f64::from(i16::MAX)) as i16
+        })
+        .collect()
 }

@@ -33,11 +33,12 @@ pub trait Session: Send + Sync {
     fn interrupted(&self) -> bool {
         false
     }
-    /// Слать модели живой микрофон, пока она говорит (перебивание голосом). ChatGPT по подписке
-    /// слышит в нём остаток своего голоса, сбивается и тормозит; его перебивает слово «Джарвис».
+    /// Передавать провайдеру речь, прошедшую подавление эха во время ответа.
     fn voice_barge_in(&self) -> bool {
         true
     }
+    /// Локально подтверждено начало новой фразы во время ответа.
+    fn speech_onset(&self) {}
     /// Последний типизированный сбой голосовой сессии (если разговор прервался из-за ошибки).
     fn last_failure(&self) -> Option<crate::voice_error::VoiceFailure> {
         None
@@ -52,21 +53,32 @@ const REPLY_WAIT_S: f64 = 8.0;
 struct DState {
     last_activity: Option<Instant>,
     last_input: Option<Instant>,
+    last_speech: Option<Instant>,
     delegations: i32,
     turn: i64,
     turn_user: String,
     turn_bot: String,
+    /// Итог инструментов («Включил …») — в конце ответа, даже если голос модели ещё дописывается.
+    turn_note: String,
     turn_bot_t0: Option<Instant>,
     reply_audio: bool,
+    reading_saved_answer: bool,
+    local_schedule: bool,
+    schedule_calls: Vec<String>,
     turn_complete: bool,
     user_end: Option<Instant>,
     muted: bool,
     muted_at: Option<Instant>,
+    dictation: bool,
     user_turns: usize,
     user_finalized: bool,
     finalized_len: usize,
     tool_called_turn: i64,
+    awaiting_tool_reply: bool,
+    tool_finished_at: Option<Instant>,
     model: String,
+    /// С какого места записи начинается звук следующей реплики (ответ модели уже пошёл).
+    heard_from: u64,
 }
 
 /// Снимок текущей пользовательской реплики и состояния диалога.
@@ -91,6 +103,8 @@ pub struct Dialog {
     followups_blocked: AtomicBool,
     stop_requested: AtomicBool,
     stop_all_requested: AtomicBool,
+    /// Запись отправленного в облако звука (0 — ещё ничего не отправляли).
+    tape: std::sync::atomic::AtomicU64,
 }
 
 const PROMISES: &[&str] = &["поищу", "найду", "подберу", "включу", "включаю", "поставлю", "запущу", "гляну", "проверю", "посмотрю"];
@@ -115,7 +129,26 @@ impl Dialog {
             followups_blocked: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             stop_all_requested: AtomicBool::new(false),
+            tape: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Звук, который движок только что отправил модели (16 кГц) — для «Послушать» в журнале.
+    pub fn sent_audio(&self, pcm: &[i16]) {
+        if pcm.is_empty() {
+            return;
+        }
+        let mut tape = self.tape.load(Ordering::Acquire);
+        if tape == 0 {
+            tape = crate::heard::store().open();
+            self.tape.store(tape, Ordering::Release);
+        }
+        crate::heard::store().push(tape, pcm);
+    }
+
+    fn heard_pos(&self) -> Option<(u64, u64)> {
+        let tape = self.tape.load(Ordering::Acquire);
+        (tape != 0).then(|| (tape, crate::heard::store().pos(tape)))
     }
 
     pub fn request_close(&self) {
@@ -179,13 +212,13 @@ impl Dialog {
         if st.turn == 0 {
             self.next_turn(&mut st);
         }
-        let existing = st.turn_bot.trim();
+        let existing = st.turn_note.trim();
         if existing.is_empty() {
-            st.turn_bot = note.into();
+            st.turn_note = note.into();
         } else if !existing.contains(note) {
-            st.turn_bot = format!("{existing} {note}");
+            st.turn_note = format!("{existing} {note}");
         }
-        let answer = st.turn_bot.trim().to_string();
+        let answer = turn_answer(&st);
         self.journal.update(st.turn, |t| t.answer = answer);
     }
 
@@ -200,20 +233,46 @@ impl Dialog {
         self.finish_turn_locked(st);
         st.turn = self.journal.new_turn(&self.route, &st.model);
         self.journal.update(st.turn, |t| t.live = true);
+        st.dictation = false;
         st.turn_user.clear();
         st.turn_bot.clear();
+        st.turn_note.clear();
         st.turn_bot_t0 = None;
         st.reply_audio = false;
         st.turn_complete = false;
         st.user_finalized = false;
         st.finalized_len = 0;
         st.tool_called_turn = 0;
+        st.awaiting_tool_reply = false;
+        st.tool_finished_at = None;
+        st.local_schedule = false;
+        st.schedule_calls.clear();
+    }
+
+    /// Claim a timer command before touching storage. Both paths use this lock.
+
+    pub fn claim_local_schedule(&self) -> bool {
+        let mut st = self.st.lock().unwrap();
+        // An unrelated action (e.g. show_mood) does not own the schedule.
+        if st.local_schedule || !st.schedule_calls.is_empty() { return false; }
+        if st.turn==0 {self.next_turn(&mut st);}
+        st.local_schedule=true;
+        true
+    }
+
+    pub fn claim_cloud_schedule(&self, key:String) -> bool {
+        let mut st=self.st.lock().unwrap();
+        if st.local_schedule || st.reading_saved_answer || st.schedule_calls.contains(&key) {return false;}
+        if st.turn==0 {self.next_turn(&mut st);}
+        st.tool_called_turn=st.turn;
+        st.schedule_calls.push(key);
+        true
     }
 
     /// Отметить, что живая модель уже вызвала инструмент в текущем ходе.
     pub fn note_tool_call(&self) {
         let mut st = self.st.lock().unwrap();
-        if st.turn == 0 || st.turn_complete {
+        if st.turn == 0 || (st.turn_complete && !st.dictation) {
             self.next_turn(&mut st);
         }
         st.tool_called_turn = st.turn;
@@ -235,8 +294,14 @@ impl Dialog {
     fn begin_user_fragment(&self, st: &mut DState, now: Instant) {
         st.last_activity = Some(now);
         st.user_end = Some(now);
+        if st.reading_saved_answer { st.local_schedule = false; st.schedule_calls.clear(); }
+        st.reading_saved_answer = false;
         // новая реплика: Джарвис уже успел поговорить (>1.5 с) — значит, это не запоздавший хвост расшифровки
-        if st.turn == 0 || st.turn_complete || st.turn_bot_t0.is_some_and(|t| now - t > Duration::from_millis(1500)) {
+        // The provider may finish a speculative reply between two dictated
+        // sentences. Keep the pending recipient until the local handler commits.
+        if st.dictation {
+            st.turn_complete = false;
+        } else if st.turn == 0 || st.turn_complete || st.turn_bot_t0.is_some_and(|t| now - t > Duration::from_millis(1500)) {
             self.next_turn(st);
         }
         if st.turn_user.is_empty() {
@@ -246,8 +311,15 @@ impl Dialog {
 
     fn finish_user_fragment(&self, st: &mut DState, now: Instant) {
         let text = st.turn_user.trim().to_string();
-        self.journal.update(st.turn, |t| t.text = text);
-        if st.muted && st.muted_at.is_some_and(|m| now - m > Duration::from_millis(600)) {
+        let clip = self.heard_pos().map(|(tape, to)| crate::heard::Clip { tape, from: st.heard_from.min(to), to });
+        self.journal.update(st.turn, |t| {
+            t.text = text;
+            if let Some(clip) = clip {
+                t.heard = true;
+                t.heard_clip = Some(clip);
+            }
+        });
+        if st.muted && !st.dictation && st.muted_at.is_some_and(|m| now - m > Duration::from_millis(600)) {
             st.muted = false; // человек договорил новую просьбу — следующий ответ уже слушаем
         }
     }
@@ -300,21 +372,39 @@ impl Dialog {
 
     pub fn provider_turn_complete(&self) {
         // Keep the text visible to the command handler until the next input arrives.
-        self.st.lock().unwrap().turn_complete = true;
+        let mut st = self.st.lock().unwrap();
+        st.turn_complete = true;
+        if st.delegations == 0 {
+            st.awaiting_tool_reply = false;
+            st.tool_finished_at = None;
+        }
+    }
+
+    /// A fast local answer is already journalled. Its TTS transcript may be
+    /// shorter, or spell out numbers. It has no separate user turn.
+    pub fn finish_for_readback(&self) {
+        let mut st = self.st.lock().unwrap();
+        st.reading_saved_answer = true;
+        self.finish_turn_locked(&mut st);
     }
 
     /// Очередной кусочек текста ответа модели.
     pub fn on_bot(&self, d: &str) {
         let mut st = self.st.lock().unwrap();
         st.last_activity = Some(Instant::now());
+        if st.reading_saved_answer { return; }
         if st.turn == 0 {
             self.next_turn(&mut st);
         }
         if st.turn_bot_t0.is_none() {
             st.turn_bot_t0 = Some(Instant::now());
+            // модель начала отвечать: дальше в записи — уже следующая реплика человека
+            if let Some((_, pos)) = self.heard_pos() {
+                st.heard_from = pos;
+            }
         }
         st.turn_bot.push_str(d);
-        let a = st.turn_bot.trim().to_string();
+        let a = turn_answer(&st);
         self.journal.update(st.turn, |t| t.answer = a);
     }
 
@@ -323,6 +413,8 @@ impl Dialog {
         let mut st = self.st.lock().unwrap();
         st.last_activity = Some(Instant::now());
         st.reply_audio = true;
+        st.awaiting_tool_reply = false;
+        st.tool_finished_at = None;
         if st.turn != 0
             && !st.turn_user.is_empty()
             && let Some(end) = st.user_end
@@ -341,10 +433,24 @@ impl Dialog {
         let mut st = self.st.lock().unwrap();
         st.delegations = (st.delegations + delta).max(0);
         st.last_activity = Some(Instant::now());
+        if delta > 0 {
+            st.turn_complete = false;
+            st.awaiting_tool_reply = true;
+            st.tool_finished_at = None;
+        } else if delta < 0 && st.delegations == 0 && st.awaiting_tool_reply {
+            st.tool_finished_at = Some(Instant::now());
+        }
     }
 
     pub fn delegations(&self) -> i32 {
         self.st.lock().unwrap().delegations
+    }
+
+    pub fn awaiting_tool_reply(&self) -> bool {
+        let st = self.st.lock().unwrap();
+        st.delegations > 0
+            || (st.awaiting_tool_reply
+                && st.tool_finished_at.is_none_or(|at| at.elapsed() < Duration::from_secs(4)))
     }
 
     /// Текущая реплика человека: id, текст и сколько прошло с последнего кусочка расшифровки.
@@ -361,7 +467,7 @@ impl Dialog {
         if st.turn == 0 {
             return (0, String::new());
         }
-        (st.turn, st.turn_bot.trim().to_string())
+        (st.turn, turn_answer(&st))
     }
 
     pub fn user_turn_snapshot(&self) -> UserTurnSnapshot {
@@ -404,6 +510,11 @@ impl Dialog {
         st.muted_at = Some(Instant::now());
     }
 
+    pub fn hold_dictation(&self, turn: i64, hold: bool) {
+        let mut st = self.st.lock().unwrap();
+        if st.turn == turn { st.dictation = hold; }
+    }
+
     pub fn muted(&self) -> bool {
         self.st.lock().unwrap().muted
     }
@@ -442,7 +553,7 @@ impl Dialog {
         let st = self.st.lock().unwrap();
         // Человек договорил, а модель ещё не начала отвечать: короткая «тишина» из
         // настроек (2 с) не должна закрывать разговор, пока Grok или Gemini думает.
-        if st.turn != 0 && !st.turn_complete && !st.turn_user.trim().is_empty() && st.turn_bot.trim().is_empty() {
+        if st.turn != 0 && !st.turn_complete && !st.turn_user.trim().is_empty() && turn_answer(&st).is_empty() {
             idle_s = idle_s.max(REPLY_WAIT_S);
         }
         let bot = st.turn_bot.trim();
@@ -461,12 +572,19 @@ impl Dialog {
             (_, input) => input,
         };
         st.delegations == 0
-            && st.last_activity.max(last_input).is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() > idle_s)
+            && st.last_activity.max(last_input).max(st.last_speech).is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() > idle_s)
     }
 
     /// Local microphone activity can arrive well before the provider's transcription.
     pub fn heard_input(&self, at: Instant) {
         self.st.lock().unwrap().last_input = Some(at);
+    }
+
+    /// Only confirmed speech can extend a completed turn past the noise grace period.
+    pub fn confirmed_speech(&self, at: Instant) {
+        let mut st = self.st.lock().unwrap();
+        st.last_input = Some(at);
+        st.last_speech = Some(at);
     }
 
     pub fn heard_input_since(&self, since: Instant) -> bool {
@@ -529,6 +647,19 @@ pub fn take_mic_caught_up_with(pending: &mut Vec<i16>, limit: usize, quiet_amp: 
     take_mic(pending, limit)
 }
 
+/// Текст реплики для журнала: речь модели, затем итог инструментов.
+fn turn_answer(st: &DState) -> String {
+    let bot = st.turn_bot.trim();
+    let note = st.turn_note.trim();
+    if note.is_empty() || bot.contains(note) {
+        bot.to_string()
+    } else if bot.is_empty() {
+        note.to_string()
+    } else {
+        format!("{bot} {note}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,6 +698,26 @@ mod tests {
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].answer, "Сейчас поищу.");
         assert_eq!(last_sentence("Да. Сейчас включу!"), " Сейчас включу");
+    }
+
+    #[test]
+    fn dictated_message_keeps_tail_after_provider_finishes_early() {
+        let dialog = Dialog::new(Arc::new(Journal::default()), "live", "");
+        dialog.on_user_final("Отправь сообщение Маше. Первая фраза.");
+        let id = dialog.utterance().0;
+        dialog.mute();
+        dialog.hold_dictation(id, true);
+        dialog.on_bot("Сейчас");
+        dialog.provider_turn_complete();
+        dialog.note_tool_call();
+        dialog.on_user_final("Я тут.");
+        assert_eq!(dialog.utterance().0, id);
+        assert!(dialog.utterance().1.ends_with("Первая фраза. Я тут."));
+        assert!(dialog.muted());
+        dialog.hold_dictation(id, false);
+        dialog.provider_turn_complete();
+        dialog.on_user_final("Новая просьба");
+        assert_ne!(dialog.utterance().0, id);
     }
 
     #[test]
@@ -613,6 +764,21 @@ mod tests {
     }
 
     #[test]
+    fn long_spoken_followup_survives_until_the_speaker_stops() {
+        let dialog = Dialog::new(Arc::new(Journal::default()), "Gemini", "");
+        dialog.on_user("Время");
+        dialog.on_bot("Шесть утра.");
+        dialog.provider_turn_complete();
+        let start = dialog.st.lock().unwrap().last_activity.unwrap();
+        for sec in 1..=90 {
+            let now = start + Duration::from_secs(sec);
+            dialog.confirmed_speech(now);
+            assert!(!dialog.idle_at(2.0, now));
+        }
+        assert!(dialog.idle_at(2.0, start + Duration::from_secs(93)));
+    }
+
+    #[test]
     fn background_audio_cannot_keep_a_finished_reply_open() {
         let dialog = Dialog::new(Arc::new(Journal::default()), "Gemini", "");
         dialog.on_user("Время");
@@ -626,6 +792,60 @@ mod tests {
         dialog.on_user("Который день недели?");
         assert_eq!(dialog.user_turns(), 2);
         assert!(!dialog.idle(4.0));
+    }
+
+    #[test]
+    fn exactly_one_timer_owner_per_turn() {
+        let d=Dialog::new(Arc::new(Journal::default()),"r","m");
+        d.on_user("выключи таймер");
+        assert!(d.claim_local_schedule());
+        assert!(!d.claim_cloud_schedule("cancel".into()));
+        d.finish_for_readback();
+        assert!(!d.claim_cloud_schedule("cancel".into()));
+        d.on_user("снова поставь таймер");
+        assert!(d.claim_cloud_schedule("set_timer".into()));
+        assert!(!d.claim_cloud_schedule("set_timer".into()));
+        assert!(!d.claim_local_schedule());
+    }
+
+    #[test]
+    fn single_reply_waits_for_post_tool_speech_or_turn_complete() {
+        let d = Dialog::new(Arc::new(Journal::default()), "gemini", "live");
+        d.on_user("включи свет");
+        d.provider_turn_complete();
+        d.working(1);
+        assert!(!d.is_turn_complete());
+        assert!(d.awaiting_tool_reply());
+
+        d.working(-1);
+        assert!(d.awaiting_tool_reply());
+
+        d.heard_voice();
+        assert!(!d.awaiting_tool_reply());
+
+        d.working(1);
+        d.working(-1);
+        assert!(d.awaiting_tool_reply());
+        d.provider_turn_complete();
+        assert!(!d.awaiting_tool_reply());
+    }
+
+    #[test]
+    fn reading_saved_answer_does_not_create_a_second_turn() {
+        let j = Arc::new(Journal::default());
+        let d = Dialog::new(j.clone(), "r", "m");
+        d.on_user("какая погода");
+        d.annotate("погода", "−2 градуса, снег 60%");
+        d.finish_for_readback();
+        d.on_bot("Минус два");
+        d.on_bot(" градуса");
+        d.finish_turn("");
+        assert_eq!(j.items(10).len(), 1);
+        assert_eq!(j.history()[0].answer, "−2 градуса, снег 60%");
+        d.on_user("а завтра");
+        d.on_bot("Ясно");
+        d.finish_turn("");
+        assert_eq!(j.history()[1].answer, "Ясно");
     }
 
     #[test]
@@ -643,6 +863,18 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(items[0].answer.contains("Ща врублю."));
         assert!(items[0].answer.contains("Включил с YouTube: Сало."));
+    }
+
+    #[test]
+    fn tool_note_stays_after_late_speech_transcript() {
+        let j = Arc::new(Journal::default());
+        let d = Dialog::new(j.clone(), "r", "m");
+        d.on_user("поставь на Яндекс Музыке");
+        d.on_bot("Секунду, запускаю трек на Яндекс");
+        d.on_bot_note("Включил (Яндекс Музыка): рисунки.");
+        d.on_bot(" Музыке.");
+        d.finish_turn("");
+        assert_eq!(j.history()[0].answer, "Секунду, запускаю трек на Яндекс Музыке. Включил (Яндекс Музыка): рисунки.");
     }
 
     #[test]

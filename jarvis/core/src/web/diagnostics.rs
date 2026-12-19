@@ -36,6 +36,49 @@ fn log_path(data_dir: &Path, source: &str) -> PathBuf {
     }
 }
 
+/// Deliberately separate from the log tail and crash report. The panel samples
+/// this only on request. No transcript, audio, device address or account data.
+pub async fn hardware(State(app): State<App>) -> Response {
+    use std::sync::atomic::Ordering;
+    let result = tokio::task::spawn_blocking(move || {
+        let s = app.store.get();
+        let eng = &app.engine;
+        let muted = eng.mic.is_muted();
+        let vqe = crate::vqe_ctl::status();
+        let levels = if muted || vqe.as_ref().is_some_and(|v| v.muted) {
+            Vec::new()
+        } else {
+            crate::mic_stats::read_blocks().into_iter().rev().take(2)
+                .map(|b| json!({"mic":b.mics,"speaker":b.spk})).collect()
+        };
+        let model = crate::hardware::station_model();
+        json!({
+            "version":crate::version(), "model":model.id, "arch":jarvis_station::arch(),
+            "device_id": crate::counter::device_hwid(),
+            "uptime_s":app.started.elapsed().as_secs(), "no_alice":s.standalone_no_alice,
+            "no_alice_marker":app.data_dir.join("no-alice").exists(),
+            "alice_running":crate::alice::voice_daemon_running(),
+            "mic":{"online":eng.mic.online(), "muted":muted, "external":eng.mic.is_external_override(),
+                   "gain_db":s.mic_gain_db, "boost_db":s.mic_boost_db, "levels_dbfs":levels},
+            "vqe":vqe,
+            "wake":{"enabled":s.wake_enabled, "sensitivity":s.wake_sensitivity,
+                    "ready":eng.listener.ready.load(Ordering::Relaxed),
+                    "probability":f32::from_bits(eng.listener.last_prob.load(Ordering::Relaxed)),
+                    "last_peak":eng.listener.peaks().into_iter().max_by_key(|peak| peak.at_ms)},
+            "talking":eng.talking(), "playing":eng.music.playing(), "paused":eng.music.paused_recently(),
+            "lights":{"brightness":s.led.brightness, "auto":s.led.auto_brightness,
+                      "clock":s.modes.clock, "clock_brightness":s.modes.brightness,
+                      "music_mode":s.led.music_mode, "music_display":s.led.music_display, "music_brightness":s.led.music_brightness,
+                      "night":s.is_night(),"quiet":s.dnd(), "hardware":eng.leds.hardware_status()},
+            "volume":crate::speakervol::hardware_status()
+        })
+    }).await;
+    match result {
+        Ok(value) => reply(StatusCode::OK, value),
+        Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error":"Не удалось опросить оборудование"})),
+    }
+}
+
 pub async fn logs(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
     let source = match query.get("src").map(String::as_str) {
         Some("alice") => "alice",
@@ -120,6 +163,12 @@ fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
     }
     push_secret(&mut set, &s.yandex_token);
     push_secret(&mut set, &s.vless);
+    for line in s.vless.lines() {
+        if let Some((key,value)) = line.split_once('=')
+            && matches!(key.trim().to_ascii_lowercase().as_str(), "privatekey" | "presharedkey" | "publickey" | "endpoint") {
+            push_secret(&mut set, value.split(['#', ';']).next().unwrap_or("").trim());
+        }
+    }
     if let Some((_, rest)) = s.vless.trim().split_once("://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         if let Some((userinfo, _)) = authority.rsplit_once('@')
@@ -701,11 +750,86 @@ fn environment_section(data_dir: &Path) -> String {
     }
     let procs: Vec<String> = seen.iter().map(|(k, v)| format!("{k}×{v}")).collect();
     let _ = writeln!(out, "processes: {}", if procs.is_empty() { "(не найдены)".into() } else { procs.join(", ") });
-    for card in ["card0/pcm0p/sub0/status", "card0/pcm0c/sub0/status"] {
+    for card in [
+        "card0/pcm0p/sub0/status",
+        "card0/pcm0c/sub0/status",
+        "card0/pcm1c/sub0/status",
+        "card0/pcm2c/sub0/status",
+    ] {
         let state = read(&format!("/proc/asound/{card}"));
         let first = state.lines().next().unwrap_or("нет").to_string();
         let _ = writeln!(out, "asound {card}: {first}");
     }
+    let qver = ["/system/vendor/quasar/version", "/system/vendor/quasar/BUILD", "/etc/yandex-release", "/etc/version"]
+        .into_iter()
+        .find_map(|p| {
+            let v = read(p);
+            if v.is_empty() { None } else { Some(format!("{p}={}", v.lines().next().unwrap_or(""))) }
+        })
+        .unwrap_or_else(|| "(нет)".into());
+    let _ = writeln!(out, "quasar_version: {qver}");
+    let _ = writeln!(
+        out,
+        "quasar_run_sh: {}",
+        if Path::new("/system/vendor/quasar/run.sh").exists() { "есть" } else { "нет" }
+    );
+    let jsh_features = match std::fs::read_to_string(data_dir.join("jarvisd.sh")) {
+        Ok(text) => format!(
+            "apply_mode={} reboot={} qlib_path={}",
+            text.contains("apply_mode"),
+            text.contains("reboot)"),
+            text.contains("/system/vendor/quasar/lib:")
+        ),
+        Err(_) => "(нет)".into(),
+    };
+    let _ = writeln!(out, "jarvisd.sh_features: {jsh_features}");
+    let mut qlibs = Vec::new();
+    for dir in ["/system/vendor/quasar/libs", "/system/vendor/quasar/lib", "/system/vendor/lib"] {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut so: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.contains(".so"))
+                .collect();
+            so.sort();
+            let interesting: Vec<String> = so
+                .iter()
+                .filter(|n| {
+                    ["evil", "vqe", "asound", "tflite", "speechkit", "bio", "onnx"]
+                        .iter()
+                        .any(|k| n.to_ascii_lowercase().contains(k))
+                })
+                .take(12)
+                .cloned()
+                .collect();
+            qlibs.push(format!("{dir}(total={}, matched=[{}])", so.len(), interesting.join(",")));
+        }
+    }
+    let _ = writeln!(out, "quasar_libs: {}", if qlibs.is_empty() { "(нет)".into() } else { qlibs.join("; ") });
+    let spot_alisa = crate::cmdspot::activation_model_dir_for("alisa")
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "(нет)".into());
+    let spot_yandex = crate::cmdspot::activation_model_dir_for("yandex")
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "(нет)".into());
+    let _ = writeln!(out, "spotter_models: alisa={spot_alisa} yandex={spot_yandex}");
+    let vqe_pid = read("/tmp/jarvisd/vqe.pid");
+    let vqe_alive = !vqe_pid.is_empty() && Path::new("/proc").join(&vqe_pid).exists();
+    let _ = writeln!(out, "jarvis_vqe_pid: {} alive={}", if vqe_pid.is_empty() { "(нет)" } else { &vqe_pid }, vqe_alive);
+    if crate::vqe_ctl::is_standalone_vqe() {
+        let vs = match crate::vqe_ctl::status() {
+            Some(st) => format!(
+                "preset={} fallback_raw={} degraded={} frames={} xruns={} muted={}",
+                st.preset, st.fallback_raw, st.degraded, st.frames, st.xruns, st.muted
+            ),
+            None => "(нет ответа)".into(),
+        };
+        let _ = writeln!(out, "vqe_status: {vs}");
+    }
+    let mics_raw = read("/tmp/jarvisd/mics.txt");
+    let mut mics_tail: Vec<&str> = mics_raw.lines().map(str::trim).filter(|l| !l.is_empty()).rev().take(5).collect();
+    mics_tail.reverse();
+    let _ = writeln!(out, "mics_txt: {}", if mics_tail.is_empty() { "(нет)".into() } else { mics_tail.join(" | ") });
     out
 }
 
@@ -784,6 +908,7 @@ pub(crate) struct ReportData {
     pub model_name: String,
     pub model_id: String,
     pub uptime_s: u64,
+    pub no_alice: bool,
     pub mic_online: bool,
     pub mic_muted: bool,
     pub mic_why: String,
@@ -852,6 +977,7 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
     let _ = writeln!(out, "arch: {}", data.arch);
     let _ = writeln!(out, "model: {} ({})", data.model_name, data.model_id);
     let _ = writeln!(out, "uptime_s: {}", data.uptime_s);
+    let _ = writeln!(out, "no_alice: {}", data.no_alice);
     let _ = writeln!(out, "mic_online: {}", data.mic_online);
     let _ = writeln!(out, "mic_muted: {}", data.mic_muted);
     if !data.mic_why.is_empty() {
@@ -968,9 +1094,10 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
         let _ = writeln!(out);
     }
 
+    let alice_title = if data.no_alice { "[maind.log (архив — Алиса выключена)]" } else { "[maind.log]" };
     for (title, lines) in [
         ("[jarvisd.log]", &data.jarvis_log),
-        ("[maind.log]", &data.alice_log),
+        (alice_title, &data.alice_log),
         ("[mediad.log]", &data.media_log),
     ] {
         let _ = writeln!(out, "{title}");
@@ -1066,6 +1193,7 @@ pub async fn report(State(app): State<App>) -> Response {
         model_name: model.name.to_string(),
         model_id: model.id.to_string(),
         uptime_s: app.started.elapsed().as_secs(),
+        no_alice: app.data_dir.join("no-alice").exists() || s.standalone_no_alice,
         mic_online: app.engine.mic.online(),
         mic_muted: app.engine.mic.is_muted(),
         mic_why: app.engine.mic.why(),
@@ -1156,6 +1284,16 @@ mod tests {
         std::fs::write(&path, format!("{}\nlast\n", "x".repeat(2 << 20))).unwrap();
         assert_eq!(tail(&path, 400, "").unwrap(), vec!["last"]);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn wireguard_fields_are_redacted_outside_the_profile() {
+        let mut s = crate::settings::Settings::default();
+        s.vless = "[Interface]\nPrivateKey = private-example= # client\n[Peer]\nPresharedKey = shared-example=\nEndpoint = test.example:51820".into();
+        let log = redact_secrets("private-example= shared-example= test.example:51820", &collect_secrets(&s));
+        for secret in ["private-example", "shared-example", "test.example"] {
+            assert!(!log.contains(secret));
+        }
     }
 
     #[test]
@@ -1317,6 +1455,7 @@ mod tests {
             model_name: "Станция Мини 2".into(),
             model_id: "yandexmini_2".into(),
             uptime_s: 42,
+            no_alice: false,
             mic_online: true,
             mic_muted: false,
             mic_why: String::new(),
@@ -1382,5 +1521,71 @@ mod tests {
         assert!(report_text.contains("line1 bad key [REDACTED]"));
         assert!(report_text.contains("[keys]
 openai: [REDACTED]"));
+    }
+
+    #[test]
+    fn render_report_marks_maind_log_as_archive_when_no_alice() {
+        let payload = ReportData {
+            timestamp: "2026-12-15T12:00:00Z".into(),
+            version: "0.10.39-dev.47".into(),
+            arch: "arm64".into(),
+            model_name: "Station Midi".into(),
+            model_id: "cucumber".into(),
+            uptime_s: 42,
+            no_alice: true,
+            mic_online: true,
+            mic_muted: false,
+            mic_why: String::new(),
+            mic_seen: String::new(),
+            mic_diag: String::new(),
+            leds_available: true,
+            wake_model_ready: true,
+            speaker_volume: 5,
+            free_data_mb: 120,
+            profiles_count: 1,
+            active_engine: "gemini".into(),
+            active_model: "gemini-live".into(),
+            active_classic: false,
+            active_idle_s: 8.0,
+            active_stt_silence_s: 0.7,
+            active_stt_engine: String::new(),
+            active_llm_engine: String::new(),
+            active_tts_engine: String::new(),
+            wake_enabled: true,
+            wake_sensitivity: 5,
+            wake_check: false,
+            wake_interrupt: true,
+            wake_reply_enabled: true,
+            voice_error_alice: true,
+            mic_boost_db: 0,
+            mic_gain_db: 0,
+            follow_up_s: 6.0,
+            train_mode: false,
+            train_voice_review: false,
+            lan_only: true,
+            home_via: "zigbee".into(),
+            radio_off: false,
+            gemini_keys_count: 1,
+            eleven_keys_count: 0,
+            has_openai: false,
+            has_grok: false,
+            has_chatgpt: false,
+            has_vless: false,
+            vless_error: String::new(),
+            vpn_subscriptions_count: 0,
+            vpn_enabled_services: vec![],
+            initial_audio: json!({}),
+            plugins: json!({}),
+            telemetry: None,
+            jarvis_log: Ok(vec![]),
+            alice_log: Ok(vec!["NAlice.TNoSpeechDetectedError".into()]),
+            media_log: Ok(vec![]),
+            sections: vec![],
+            private_words: vec![],
+        };
+        let report_text = render_report(&payload, &[]);
+        assert!(report_text.contains("no_alice: true"));
+        assert!(report_text.contains("[maind.log (архив — Алиса выключена)]"));
+        assert!(!report_text.contains("\n[maind.log]\n"));
     }
 }
