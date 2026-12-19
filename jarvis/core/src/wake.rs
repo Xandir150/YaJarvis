@@ -212,6 +212,15 @@ fn load_builtin_jarvis(data: &Path, training: bool) -> (Vec<u8>, bool) {
     {
         return (bin, true);
     }
+    // Штатный «Джарвис» на openWakeWord (wake_oww.bin + oww.bin), как до prebeta; без них или с флагом
+    // disable-oww остаётся встроенная модель KWS.
+    if !data.join("disable-oww").exists()
+        && data.join("oww.bin").is_file()
+        && let Ok(head) = std::fs::read(data.join("wake_oww.bin"))
+        && is_oww_head(&head)
+    {
+        return (head, false);
+    }
     (crate::wake_profiles::BUILTIN_JARVIS.to_vec(), false)
 }
 
