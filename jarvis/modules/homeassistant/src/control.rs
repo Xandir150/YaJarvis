@@ -113,6 +113,12 @@ impl Client {
         let ws_ready = self.ws.state.read().unwrap().connected;
         let entities = self.catalog(action != "status" && !ws_ready).await?;
         let find = |id: &str| entities.iter().find(|e| e.entity_id == id);
+        // Модель иногда ошибается с типом: подсветку на реле (в HA это switch.x) называет light.x.
+        // Такого id нет, а устройство с тем же именем после точки ровно одно — значит, речь о нём.
+        let entity = match find(&entity) {
+            Some(_) => entity,
+            None => same_object_elsewhere(&entities, &entity).map(|e| e.entity_id.clone()).unwrap_or(entity),
+        };
 
         if action == "clean_room" {
             return self.action_clean_room(a, &entities).await;
@@ -769,12 +775,16 @@ impl Client {
         let q_stems = stems(query);
         let st = self.ws.state.read().unwrap();
 
+        // Два прохода: сначала с типом из запроса, а если пусто — без него. Устройство, которое человек называет
+        // лампой, в HA может быть другого типа, и ответ «ничего не найдено» тогда вводит модель в заблуждение.
         let mut hits: Vec<String> = Vec::new();
+        let mut any_domain = false;
+        loop {
         for e in &entities {
             if self.is_excluded(e) {
                 continue;
             }
-            if !domain_filter.is_empty() && e.domain() != domain_filter {
+            if !any_domain && !domain_matches(e, domain_filter) {
                 continue;
             }
             let area = self.area_of(&st, &e.entity_id);
@@ -794,11 +804,15 @@ impl Client {
                         && (norm(&al.name).contains(&q_norm)
                             || (!q_stems.is_empty() && subset_stems(&q_stems, &stems(&al.name))))
                 });
+                // своё имя из панели и исходное имя из HA: устройство находится по обоим
+                let ha_name = e.attributes.get("_ha_name").and_then(Value::as_str).unwrap_or("");
+                let names = format!("{} {ha_name}", e.name());
                 let text_hit = e.entity_id.to_lowercase().contains(&q_norm)
                     || norm(e.name()).contains(&q_norm)
+                    || (!ha_name.is_empty() && norm(ha_name).contains(&q_norm))
                     || norm(area_name).contains(&q_norm)
                     || (!q_stems.is_empty()
-                        && (subset_stems(&q_stems, &stems(e.name()))
+                        && (subset_stems(&q_stems, &stems(&names))
                             || (!area_name.is_empty()
                                 && subset_stems(&q_stems, &stems(area_name)))));
                 if !alias_hit && !text_hit {
@@ -818,8 +832,18 @@ impl Client {
                 break;
             }
         }
+        if !hits.is_empty() || any_domain || domain_filter.is_empty() {
+            break;
+        }
+        any_domain = true;
+        }
         if hits.is_empty() {
             Ok("Ничего не найдено в Home Assistant.".into())
+        } else if any_domain {
+            Ok(format!(
+                "Среди устройств типа «{domain_filter}» ничего нет. Найдено среди других типов (entity_id бери отсюда как есть):\n{}",
+                hits.join("\n")
+            ))
         } else {
             Ok(hits.join("\n"))
         }
@@ -1070,4 +1094,21 @@ impl Client {
             .collect();
         Ok(clip_str(&results.join("\n"), 3000))
     }
+}
+
+/// Подходит ли устройство под тип из запроса модели. «light» включает и выключатели, которые в доме служат светом:
+/// подсветка на реле в HA — `switch`, а человек и модель называют её лампой.
+fn domain_matches(e: &Entity, filter: &str) -> bool {
+    filter.is_empty() || e.domain() == filter || (filter == "light" && e.domain() == "switch" && fast::is_lighting(e))
+}
+
+/// Устройство с тем же именем после точки, но другого типа (`light.x` → `switch.x`), если оно ровно одно.
+fn same_object_elsewhere<'a>(entities: &'a [Entity], entity_id: &str) -> Option<&'a Entity> {
+    let (_, object) = entity_id.split_once('.')?;
+    if object.is_empty() {
+        return None;
+    }
+    let mut same = entities.iter().filter(|e| e.entity_id.split_once('.').is_some_and(|(_, o)| o == object));
+    let first = same.next()?;
+    same.next().is_none().then_some(first)
 }

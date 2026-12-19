@@ -1835,3 +1835,49 @@ async fn panel_includes_color_attributes_and_controls_color_temp() {
         json!([10, 132, 255])
     );
 }
+
+/// Подсветка на реле: в HA это `switch`, в панели ей дали короткое имя и тип «свет». Модель называет её лампой.
+#[tokio::test]
+async fn relay_backlight_is_found_as_a_light_by_both_names_and_a_wrong_domain_is_forgiven() {
+    let mut relay = entity("switch.tuya_abc_switch_1", "off");
+    relay.attributes = json!({"friendly_name": "Подсветка Белая"});
+    let mut lamp = entity("light.desk", "off");
+    lamp.attributes = json!({"friendly_name": "Настольная лампа"});
+    let mut pump = entity("switch.boiler", "off");
+    pump.attributes = json!({"friendly_name": "Бойлер"});
+    let server = server(vec![relay, lamp, pump]).await;
+    let ha = HomeAssistant::new().unwrap();
+    let mut with_name = params(&server, "control", Value::Null, vec![]);
+    with_name["config"]["devices"] = json!({"switch.tuya_abc_switch_1": {"name": "Белая", "kind": "light"}});
+    let ask = |args: Value| {
+        let mut p = with_name.clone();
+        p["args"] = json!(args.to_string());
+        p
+    };
+
+    // своё имя в любом падеже и исходное имя из HA, в том числе с типом light в запросе
+    for query in ["Белую", "белая", "Подсветка белая"] {
+        let found = ha.request(ask(json!({"action":"search","query":query,"domain":"light"}))).await.unwrap();
+        let found = found.as_str().unwrap();
+        assert!(found.contains("switch.tuya_abc_switch_1"), "{query}: {found}");
+        assert!(!found.contains("Среди устройств типа"), "реле-свет входит в light: {found}");
+    }
+    // обычный выключатель под light не подходит, но поиск не отвечает «ничего нет», а показывает его с пометкой
+    let other = ha.request(ask(json!({"action":"search","query":"бойлер","domain":"light"}))).await.unwrap();
+    let other = other.as_str().unwrap();
+    assert!(other.contains("Среди устройств типа «light» ничего нет") && other.contains("switch.boiler"), "{other}");
+    let none = ha.request(ask(json!({"action":"search","query":"несуществующее","domain":"light"}))).await.unwrap();
+    assert_eq!(none, "Ничего не найдено в Home Assistant.");
+
+    // модель ошиблась с типом в entity_id: команда уходит настоящему устройству
+    let done = ha.request(ask(json!({"action":"turn_on","entity_id":"light.tuya_abc_switch_1"}))).await.unwrap();
+    assert!(done.as_str().unwrap().contains("Белая"), "{done}");
+    let calls = server.state.posts.lock().unwrap().clone();
+    assert!(
+        calls.iter().any(|(op, v)| op == "switch/turn_on" && v["entity_id"] == "switch.tuya_abc_switch_1"),
+        "{calls:?}"
+    );
+    // совсем чужой id по-прежнему отклоняется
+    let err = ha.request(ask(json!({"action":"turn_on","entity_id":"light.nothing_like_it"}))).await.unwrap();
+    assert!(err.as_str().unwrap().contains("не найден"), "{err}");
+}
