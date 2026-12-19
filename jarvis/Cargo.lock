@@ -1277,6 +1277,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-tungstenite 0.28.0",
  "zip",
 ]
 

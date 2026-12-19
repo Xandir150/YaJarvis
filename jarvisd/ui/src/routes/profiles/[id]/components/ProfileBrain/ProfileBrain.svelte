@@ -278,9 +278,12 @@
           {@render options(providers.tts)}
         </select>
       </div>
-      {#if profile.tts_engine !== "none"}
+      {#if profile.tts_engine !== "none" && profile.tts_engine !== "station"}
         {@render stageModel("tts", "Модель озвучки", ttsKind, models.tts[ttsKind])}
       {/if}
+    {/if}
+    {#if engineReady && classic && ttsProvider === "station"}
+      <p class="note" id="p-station-note">Говорит тот же облачный синтез Яндекса, что и штатная Алиса: ключи и подключения не нужны, но нужен интернет. Голос по умолчанию — Захар, другие выбираются ниже в разделе «Голос».</p>
     {/if}
     {#if engineReady && ttsProvider === "elevenlabs"}
       <div class="f" id="p-el-voices-bar">

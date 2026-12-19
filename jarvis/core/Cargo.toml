@@ -43,6 +43,7 @@ regex-lite = "0.1"
 zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "socks", "stream", "http2"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 
 libopus_sys = { version = "0.4", features = ["bundled", "static"] }
 nanomp3 = { version = "0.2", default-features = false, features = ["alloc"] }
