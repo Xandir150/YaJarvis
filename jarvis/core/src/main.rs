@@ -10,6 +10,7 @@ mod phrasespot;
 mod launchpatch;
 mod audio;
 mod bio;
+mod blocking;
 mod bluetooth;
 mod chatgpt;
 mod chatgpt_accounts;
