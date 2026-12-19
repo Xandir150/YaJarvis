@@ -1,2 +1,287 @@
-.player {padding-block:10px}
-.player audio {width:min(100%,420px)}
+.wizard {
+  display: grid;
+  gap: 20px;
+  padding: 24px 0;
+  min-width: 0;
+}
+
+.title {
+  margin: 0;
+}
+
+.steps {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.stepItem {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding-top: 10px;
+  border-top: 2px solid var(--line2);
+  color: var(--fg3);
+  font-size: 12px;
+  line-height: 16px;
+  text-align: center;
+}
+
+.stepItem.past {
+  border-top-color: var(--ok);
+  color: var(--fg2);
+}
+
+.stepItem.current {
+  border-top-color: var(--fg);
+  color: var(--fg);
+}
+
+.num {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1px solid var(--line3);
+  font-size: 12px;
+}
+
+.past .num {
+  background: var(--ok-soft);
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.current .num {
+  background: var(--fg);
+  border-color: var(--fg);
+  color: var(--bg);
+}
+
+.stepLabel {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.panel {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--card);
+}
+
+.panel h3 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 24px;
+}
+
+.panel p {
+  margin: 0;
+}
+
+.checks {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.check {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.checkText {
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.badge {
+  flex: none;
+  min-width: 96px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 20px;
+  text-align: center;
+  background: var(--raise);
+  color: var(--fg2);
+}
+
+.badge.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.badge.bad {
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+
+.hint {
+  padding-left: 4px;
+  color: var(--fg2);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.hint a,
+.panel p a {
+  text-decoration: underline;
+}
+
+.modes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.mode {
+  display: grid;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--line2);
+  border-radius: 10px;
+  background: var(--raise);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.mode span {
+  color: var(--fg2);
+  font-size: 13px;
+}
+
+.mode:disabled {
+  opacity: .5;
+  cursor: default;
+}
+
+.modeOn {
+  border-color: var(--fg);
+  box-shadow: 0 0 0 1px var(--fg);
+}
+
+.more summary {
+  cursor: pointer;
+  color: var(--fg2);
+  font-size: 13px;
+}
+
+.more[open] summary {
+  margin-bottom: 12px;
+}
+
+.file {
+  width: 100%;
+  min-width: 0;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chip {
+  min-width: 44px;
+  height: 44px;
+  padding: 0 8px;
+  border: 1px dashed var(--line3);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--fg3);
+  cursor: pointer;
+}
+
+.chip.bg {
+  border-radius: 22px;
+}
+
+.chip.has {
+  border-style: solid;
+  border-color: var(--ok);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.chip.sel {
+  border-color: var(--fg);
+  box-shadow: 0 0 0 1px var(--fg);
+  color: var(--fg);
+}
+
+.chip:disabled {
+  cursor: default;
+}
+
+.audio {
+  width: min(100%, 420px);
+}
+
+.next {
+  display: grid;
+  gap: 8px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.fields {
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
+.savedPhrase {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 860px) {
+  .modes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .panel {
+    padding: 16px;
+  }
+
+  .stepLabel {
+    font-size: 11px;
+  }
+}
+
+.instruction {
+  color: var(--fg);
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 600;
+}
+
+.chip {
+  min-width: 48px;
+  height: 48px;
+}
+
+.panel :global(.btn) {
+  min-height: 44px;
+}
+
+.panel progress:global(.bar) {
+  height: 8px;
+  border-radius: 4px;
+}
