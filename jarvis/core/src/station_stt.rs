@@ -277,6 +277,189 @@ async fn spot_phrase_at(
     }
 }
 
+/// Сколько слушать ответ на вопрос.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ListenTiming {
+    /// Сколько ждать, пока человек начнёт отвечать. Начатый ответ не обрывается (не дольше [`ANSWER_LIMIT`] сверх этого).
+    pub max: Duration,
+    /// Человек начал отвечать и замолчал на столько — ответ закончен.
+    pub pause: Duration,
+}
+
+/// Чем кончилось прослушивание.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Heard {
+    Answer(String),
+    Silence,
+    /// Звук перестал поступать: прослушивание остановили.
+    Cancelled,
+}
+
+/// Предел самого ответа.
+const ANSWER_LIMIT: Duration = Duration::from_secs(60);
+/// Сколько ждать итог (со знаками препинания) после того, как ответ закончен.
+const ANSWER_RESULT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Сколько обрывов связи подряд терпим, пока человек не ответил.
+const LISTEN_RETRIES: u32 = 2;
+
+/// Свободный ответ человека → текст. Звук идёт на сервер по мере поступления. Сервер сам делит речь на реплики по
+/// коротким паузам, поэтому после его итога слушаем дальше, пока тишина не продлится `pause`, и склеиваем сказанное.
+pub(crate) async fn listen(
+    rx: tokio::sync::mpsc::Receiver<Vec<i16>>,
+    language: &str,
+    timing: ListenTiming,
+) -> Result<Heard, String> {
+    listen_at(crate::station_tts::URL, rx, language, timing).await
+}
+
+async fn listen_at(
+    url: &str,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<i16>>,
+    language: &str,
+    timing: ListenTiming,
+) -> Result<Heard, String> {
+    let deadline = tokio::time::Instant::now() + timing.max;
+    let mut said: Vec<String> = Vec::new();
+    // когда последний раз менялось расслышанное; None — человек ещё не говорил
+    let mut changed: Option<tokio::time::Instant> = None;
+    let mut failures = 0;
+    loop {
+        let end = answer_end(changed, deadline, timing.pause);
+        if tokio::time::Instant::now() >= end {
+            return Ok(heard(said));
+        }
+        let mut partial = String::new();
+        let turn = tokio::select! {
+            turn = listen_turn(url, &mut rx, language, timing.pause, deadline, &mut changed, &mut partial) => turn,
+            // сервер не отвечает: прослушивание всё равно заканчивается вовремя
+            _ = tokio::time::sleep_until(deadline + ANSWER_LIMIT + ANSWER_RESULT_TIMEOUT) => Ok(Turn::Finished(None)),
+        };
+        match turn {
+            Ok(Turn::Cancelled) => return Ok(Heard::Cancelled),
+            Ok(Turn::Utterance(text)) => {
+                failures = 0;
+                if text.is_empty() {
+                    // тишина: сервер закрыл реплику, открываем следующую без спешки
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                } else {
+                    said.push(text);
+                }
+            }
+            Ok(Turn::Finished(text)) => {
+                said.push(text.filter(|t| !t.is_empty()).unwrap_or(partial));
+                return Ok(heard(said));
+            }
+            Err(e) => {
+                // расслышанное до обрыва не теряем
+                if !partial.is_empty() {
+                    said.push(partial);
+                }
+                failures += 1;
+                if failures > LISTEN_RETRIES {
+                    return if said.is_empty() { Err(e) } else { Ok(heard(said)) };
+                }
+                log::info!("ответ на вопрос: {e}, переподключаюсь");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+/// Когда перестать слушать: молчит — в срок, заговорил — после паузы.
+fn answer_end(changed: Option<tokio::time::Instant>, deadline: tokio::time::Instant, pause: Duration) -> tokio::time::Instant {
+    changed.map_or(deadline, |at| (at + pause).min(deadline + ANSWER_LIMIT))
+}
+
+fn heard(said: Vec<String>) -> Heard {
+    let text = said.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    if text.is_empty() { Heard::Silence } else { Heard::Answer(text) }
+}
+
+enum Turn {
+    /// Сервер закончил реплику; человек может продолжить.
+    Utterance(String),
+    /// Ответ закончен (пауза или вышло время); итог сервера, если он успел.
+    Finished(Option<String>),
+    Cancelled,
+}
+
+/// Одна реплика на сервере.
+async fn listen_turn(
+    url: &str,
+    rx: &mut tokio::sync::mpsc::Receiver<Vec<i16>>,
+    language: &str,
+    pause: Duration,
+    deadline: tokio::time::Instant,
+    changed: &mut Option<tokio::time::Instant>,
+    partial: &mut String,
+) -> Result<Turn, String> {
+    let mut ws = crate::station_tts::connect(url).await.map_err(|e| e.replace("синтезом", "распознаванием").replace("Синтез", "Распознавание"))?;
+    let closed = || "Распознавание Яндекса закрыло соединение".to_string();
+    ws.send(Message::text(recognize_event(&crate::station_tts::message_id(), lang_tag(language))))
+        .await
+        .map_err(|_| closed())?;
+    let mut pending: Vec<u8> = Vec::with_capacity(SPOT_FRAME_BYTES * 2);
+    let mut finishing: Option<tokio::time::Instant> = None;
+    loop {
+        let until = match finishing {
+            Some(at) => at,
+            None => answer_end(*changed, deadline, pause),
+        };
+        tokio::select! {
+            pcm = rx.recv() => {
+                let Some(pcm) = pcm else {
+                    let _ = ws.close(None).await;
+                    return Ok(Turn::Cancelled);
+                };
+                if finishing.is_some() {
+                    continue;
+                }
+                pending.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
+                while pending.len() >= SPOT_FRAME_BYTES {
+                    let mut frame = STREAM_ID.to_be_bytes().to_vec();
+                    frame.extend(pending.drain(..SPOT_FRAME_BYTES));
+                    ws.send(Message::binary(frame)).await.map_err(|_| closed())?;
+                }
+            }
+            _ = tokio::time::sleep_until(until) => {
+                if finishing.is_some() || partial.is_empty() {
+                    let _ = ws.close(None).await;
+                    return Ok(Turn::Finished(None));
+                }
+                ws.send(Message::text(end_event())).await.map_err(|_| closed())?;
+                finishing = Some(tokio::time::Instant::now() + ANSWER_RESULT_TIMEOUT);
+            }
+            msg = ws.next() => match msg {
+                Some(Ok(Message::Text(t))) => match parse_note(t.as_str()) {
+                    Note::Partial(text) => {
+                        if !text.is_empty() && text != *partial {
+                            *partial = text;
+                            *changed = Some(tokio::time::Instant::now());
+                        }
+                    }
+                    Note::Final(text) => {
+                        let _ = ws.close(None).await;
+                        if finishing.is_some() {
+                            return Ok(Turn::Finished(Some(text)));
+                        }
+                        let shown = std::mem::take(partial);
+                        if shown.is_empty() && !text.is_empty() {
+                            *changed = Some(tokio::time::Instant::now());
+                        }
+                        // пустой итог после расслышанных слов: берём расслышанное
+                        let text = if text.is_empty() { shown } else { text };
+                        return Ok(Turn::Utterance(text));
+                    }
+                    Note::Error(raw) => return Err(friendly_error(&raw)),
+                    Note::Other => {}
+                },
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(closed()),
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+}
+
 /// Звук из WAV: 16 бит, моно или стерео; частота приводится к 16 кГц.
 pub fn pcm_from_wav(wav: &[u8]) -> Result<Vec<i16>, String> {
     const BAD: &str = "Нужен WAV 16 бит";
@@ -515,6 +698,106 @@ mod tests {
         assert!(recognize_at(&url, &json!({"audio_b64": "###"})).await.is_err());
         let not_wav = base64::engine::general_purpose::STANDARD.encode(b"hello hello hello hello hello hello hello hello");
         assert_eq!(recognize_at(&url, &json!({"audio_b64": not_wav})).await.unwrap_err(), "Нужен WAV 16 бит");
+    }
+
+    /// Поддельный uniproxy для свободного ответа: на каждое соединение свой сценарий (номер кадра, текст, итоговый ли он);
+    /// на «звук закончился» отвечает итогом с точкой. Сценарии кончились — соединения принимаются, но молчат.
+    async fn fake_listen(listener: TcpListener, sessions: Vec<Vec<(usize, &'static str, bool)>>) {
+        let mut sessions = sessions.into_iter();
+        while let Ok((tcp, _)) = listener.accept().await {
+            let steps = sessions.next().unwrap_or_default();
+            let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else { continue };
+            let (mut frames, mut next, mut last) = (0usize, 0usize, "");
+            let note = |text: &str, fin: bool| {
+                Message::text(json!({"directive":{"payload":{"recognition":[{"normalized":text}],"endOfUtt":fin,"responseCode":"OK"},"header":{"name":"Result"}}}).to_string())
+            };
+            while let Some(Ok(msg)) = ws.next().await {
+                match msg {
+                    Message::Binary(_) => {
+                        frames += 1;
+                        while next < steps.len() && steps[next].0 <= frames {
+                            let (_, text, fin) = steps[next];
+                            last = text;
+                            let _ = ws.send(note(text, fin)).await;
+                            next += 1;
+                        }
+                    }
+                    Message::Text(t) if t.as_str().contains("streamcontrol") => {
+                        let _ = ws.send(note(&format!("{last}."), true)).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Микрофон шлёт кадры 50 мс каждые 10 мс, пока его слушают (или `frames` штук, потом канал закрывается).
+    async fn listen_run(
+        sessions: Vec<Vec<(usize, &'static str, bool)>>,
+        frames: usize,
+        max_ms: u64,
+        pause_ms: u64,
+    ) -> (Result<Heard, String>, Duration) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/uni.ws", listener.local_addr().unwrap());
+        let server = tokio::spawn(fake_listen(listener, sessions));
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<i16>>(1500);
+        tokio::spawn(async move {
+            for _ in 0..frames {
+                if tx.send(vec![100i16; SPOT_FRAME_BYTES / 2]).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let started = std::time::Instant::now();
+        let timing = ListenTiming { max: Duration::from_millis(max_ms), pause: Duration::from_millis(pause_ms) };
+        let got = listen_at(&url, rx, "ru", timing).await;
+        server.abort();
+        (got, started.elapsed())
+    }
+
+    const ENDLESS: usize = 100_000;
+
+    #[tokio::test]
+    async fn listen_returns_the_answer_after_a_pause() {
+        let (got, took) = listen_run(vec![vec![(2, "да", false), (5, "да давай", false)]], ENDLESS, 5000, 300).await;
+        assert_eq!(got.unwrap(), Heard::Answer("да давай.".into()));
+        assert!(took < Duration::from_secs(3), "ответ не ждёт конца окна: {took:?}");
+    }
+
+    #[tokio::test]
+    async fn listen_joins_utterances_split_by_the_server() {
+        let sessions = vec![vec![(2, "делай", false), (4, "Делай первый.", true)], vec![(3, "второй потом", false)]];
+        let (got, _) = listen_run(sessions, ENDLESS, 5000, 600).await;
+        assert_eq!(got.unwrap(), Heard::Answer("Делай первый. второй потом.".into()));
+    }
+
+    #[tokio::test]
+    async fn listen_waits_the_whole_window_in_silence() {
+        // сервер закрывает пустые реплики раньше срока: это ещё не «нет ответа»
+        let (got, took) = listen_run(vec![vec![(2, "", true)], vec![(2, "", true)]], ENDLESS, 700, 200).await;
+        assert_eq!(got.unwrap(), Heard::Silence);
+        assert!(took >= Duration::from_millis(700), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn listen_does_not_cut_an_answer_begun_before_the_deadline() {
+        let steps = vec![(20, "я думаю", false), (45, "я думаю надо", false), (65, "я думаю надо подождать", false)];
+        let (got, took) = listen_run(vec![steps], ENDLESS, 400, 500).await;
+        assert_eq!(got.unwrap(), Heard::Answer("я думаю надо подождать.".into()));
+        assert!(took > Duration::from_millis(400), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn listen_is_cancelled_with_the_microphone_and_reports_no_connection() {
+        let (got, _) = listen_run(vec![vec![]], 5, 5000, 300).await;
+        assert_eq!(got.unwrap(), Heard::Cancelled);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<i16>>(10);
+        let timing = ListenTiming { max: Duration::from_secs(5), pause: Duration::from_millis(300) };
+        let err = listen_at("http://127.0.0.1:9/uni.ws", rx, "ru", timing).await.unwrap_err();
+        assert!(err.starts_with("Нет связи с распознаванием Яндекса"), "{err}");
+        drop(tx);
     }
 
     /// Поддельный uniproxy для быстрых фраз: после N-го кадра звука присылает очередной результат из сценария

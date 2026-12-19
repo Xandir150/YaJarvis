@@ -296,6 +296,7 @@ pub fn router(app: App) -> Router {
         .route("/api/ha/status", get(ha_bridge::status))
         .route("/api/ha/announce", post(ha_bridge::announce))
         .route("/api/ha/ask", post(ha_bridge::ask))
+        .route("/api/ha/listen", post(ha_bridge::listen))
         .route("/api/ha/action", post(ha_bridge::action))
         .route("/api/ha/phrases", get(ha_bridge::phrases_list).post(ha_bridge::phrases_upsert))
         .route("/api/ha/phrases/{id}", delete(ha_bridge::phrases_delete))

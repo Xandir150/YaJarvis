@@ -459,6 +459,127 @@ pub async fn ask(State(app): State<App>, Json(v): Json<Value>) -> Response {
     }
 }
 
+/// Сколько слушать ответ, если в запросе не сказано, с.
+const LISTEN_DEFAULT_S: f64 = 20.0;
+const LISTEN_MIN_S: f64 = 3.0;
+const LISTEN_MAX_S: f64 = 120.0;
+/// Пауза, после которой ответ считается законченным, с.
+const PAUSE_DEFAULT_S: f64 = 1.5;
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct ListenReq {
+    /// Вопрос вслух; пустой — сразу слушаем.
+    pub text: String,
+    pub profile: String,
+    pub listen_seconds: Option<f64>,
+    pub pause_seconds: Option<f64>,
+    pub language: String,
+    pub volume: Option<i64>,
+    pub chime: bool,
+    pub respect_night: Option<bool>,
+}
+
+impl ListenReq {
+    fn timing(&self) -> crate::station_stt::ListenTiming {
+        crate::station_stt::ListenTiming {
+            max: Duration::from_secs_f64(self.listen_seconds.unwrap_or(LISTEN_DEFAULT_S).clamp(LISTEN_MIN_S, LISTEN_MAX_S)),
+            pause: Duration::from_secs_f64(self.pause_seconds.unwrap_or(PAUSE_DEFAULT_S).clamp(0.5, 5.0)),
+        }
+    }
+}
+
+/// Спросить вслух и вернуть ответ человека текстом. ИИ Джарвиса в этом не участвует: ответ уходит только тому, кто спросил.
+pub async fn listen(State(app): State<App>, Json(req): Json<ListenReq>) -> Response {
+    use crate::station_stt::Heard;
+    let question = req.text.trim().to_string();
+    if question.len() > 4000 {
+        return bad("Вопрос: до 4000 байт");
+    }
+    let profile = match req.profile.trim() {
+        "" => None,
+        q => match app.store.get().find_profile(q) {
+            Some(p) => Some(p.id),
+            None => return bad(format!("Ассистент «{q}» не найден")),
+        },
+    };
+    let timing = req.timing();
+    if req.respect_night.unwrap_or(true) && app.store.is_night() {
+        return reply(StatusCode::OK, json!({"ok": true, "answered": false, "answer": "", "skipped": "night_mode"}));
+    }
+    let engine = app.engine.clone();
+    if engine.mic.is_muted() || !engine.mic.online() {
+        let error = if engine.mic.is_muted() { "Микрофон колонки выключен" } else { "Микрофон колонки не на связи" };
+        return reply(StatusCode::OK, json!({"ok": false, "error": error, "mic": false}));
+    }
+    let busy = || {
+        reply(StatusCode::OK, json!({"ok": false, "busy": true, "error": "Колонка сейчас разговаривает"}))
+    };
+    // объявления и другие вопросы ждать не заставляем: спрашивающий решит сам, когда повторить
+    let Ok(_turn) = app.ha_announce_lock.clone().try_lock_owned() else { return busy() };
+    if engine.talking() || engine.timers.is_ringing() {
+        return busy();
+    }
+    let generation = engine.speech_generation();
+    let interrupted = || {
+        reply(StatusCode::OK, json!({"ok": false, "interrupted": true, "error": "Вопрос прервали на колонке"}))
+    };
+    if !question.is_empty() {
+        let (speaker, text, volume, chime) = (engine.clone(), question.clone(), req.volume.filter(|&v| v != 0), req.chime);
+        let said = tokio::task::spawn_blocking(move || {
+            struct RestoreVol(Option<i64>);
+            impl Drop for RestoreVol {
+                fn drop(&mut self) {
+                    if let Some(old) = self.0.take() {
+                        let _ = crate::speakervol::set_alice_volume(old);
+                    }
+                }
+            }
+            let _volume = volume.map(|v| {
+                let old = crate::speakervol::speaker_volume();
+                let _ = crate::speakervol::set_alice_volume(v.clamp(1, 10));
+                RestoreVol(old)
+            });
+            if chime {
+                speaker.play_sound(Sound::TurnOn);
+            }
+            speaker.say_aloud_with_profile(&text, Duration::from_secs(60), profile.as_deref(), false)
+        })
+        .await;
+        match said {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) if e == crate::engine::INTERRUPTED => return interrupted(),
+            Ok(Err(e)) => return bad(e),
+            Err(e) => return bad(e.to_string()),
+        }
+    }
+    let language = if req.language.trim().is_empty() { "ru" } else { req.language.trim() };
+    let started = std::time::Instant::now();
+    let answer = match engine.listen_answer(language, timing, generation).await {
+        Ok(Heard::Answer(text)) => text,
+        Ok(Heard::Silence) => String::new(),
+        Ok(Heard::Cancelled) => return interrupted(),
+        Err(e) => return bad(e),
+    };
+    // в журнал панели, но не в память разговора: `note` отдал бы ответ ИИ Джарвиса
+    let turn = engine.journal.new_turn("Вопрос по API", "");
+    engine.journal.update(turn, |t| {
+        t.text = answer.clone();
+        t.answer = question.clone();
+    });
+    log::info!("вопрос по API: {} за {:.1} с", if answer.is_empty() { "без ответа" } else { "ответ получен" }, started.elapsed().as_secs_f64());
+    reply(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "answered": !answer.is_empty(),
+            "answer": answer,
+            "question": question,
+            "listen_seconds": timing.max.as_secs_f64(),
+        }),
+    )
+}
+
 pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
     let act = v["action"].as_str().unwrap_or("").trim();
     match act {
@@ -1284,6 +1405,43 @@ mod tests {
         drop(_permits);
 
         server_task.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn listen_time_has_a_default_and_limits() {
+        let timing = |v: Value| serde_json::from_value::<ListenReq>(v).unwrap().timing();
+        let t = timing(json!({}));
+        assert_eq!((t.max, t.pause), (Duration::from_secs(20), Duration::from_millis(1500)));
+        let t = timing(json!({"listen_seconds": 45, "pause_seconds": 3}));
+        assert_eq!((t.max, t.pause), (Duration::from_secs(45), Duration::from_secs(3)));
+        let t = timing(json!({"listen_seconds": 100000, "pause_seconds": 0}));
+        assert_eq!((t.max, t.pause), (Duration::from_secs(120), Duration::from_millis(500)));
+        assert_eq!(timing(json!({"listen_seconds": -5})).max, Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn listen_checks_night_profile_and_microphone_before_speaking() {
+        let (app, dir) = test_app();
+        let ask = |v: Value| {
+            let app = app.clone();
+            async move {
+                let r = listen(State(app), Json(serde_json::from_value(v).unwrap())).await;
+                let code = r.status();
+                let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+                (code, serde_json::from_slice::<Value>(&body).unwrap())
+            }
+        };
+        let (code, v) = ask(json!({"text": "Делаем?"})).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!((v["skipped"].as_str(), v["answered"].as_bool()), (Some("night_mode"), Some(false)));
+        let (code, _) = ask(json!({"text": "Делаем?", "profile": "нет такого"})).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        // микрофона в тесте нет: вопрос вслух не задаём, раз ответ всё равно не услышим
+        let (code, v) = ask(json!({"text": "Делаем?", "respect_night": false})).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!((v["ok"].as_bool(), v["mic"].as_bool()), (Some(false), Some(false)));
+        assert!(app.engine.journal.items(5).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

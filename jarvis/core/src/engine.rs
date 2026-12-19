@@ -485,6 +485,8 @@ pub struct Engine {
     /// Быстрые фразы-активаторы: сеанс Vosk после слова и кеш фраз из сценариев HA.
     phrase_spot: Mutex<Option<crate::phrasespot::Spot>>,
     phrases: crate::phrasespot::Phrases,
+    /// Ответ на вопрос по API (`/api/ha/listen`): пока сеанс открыт, микрофон идёт только сюда, мимо слова активации и ИИ.
+    answer_tap: Mutex<Option<tokio::sync::mpsc::Sender<Vec<i16>>>>,
     last_error_notice: Mutex<Option<(String, Instant)>>,
     last_music_cmd: Mutex<Option<(&'static str, Instant)>>,
     error_speaking: AtomicBool,
@@ -1121,7 +1123,7 @@ impl Engine {
             speech_epoch: AtomicU64::new(0), speech_notify: tokio::sync::Notify::new(), saying: AtomicBool::new(false), previews: Default::default(),
             wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(),
             phrase_spot: Default::default(), phrases: Default::default(),
-            last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), error_speaking: AtomicBool::new(false),
+            answer_tap: Mutex::default(), last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), error_speaking: AtomicBool::new(false),
             alarm_preview: AtomicBool::new(false),
             alarm_preview_provider: Mutex::default(),
             alarm_stream: Mutex::default(),
@@ -1449,7 +1451,19 @@ impl Engine {
                 let mut batch = crate::training_io::AudioBatch::default();
                 let mut activity = InputActivity::default();
                 let mut gate = BargeGate::default();
+                let mut answering = false;
                 for raw in rx {
+                    if e.feed_answer(&raw) {
+                        answering = true;
+                        continue;
+                    }
+                    if std::mem::take(&mut answering) {
+                        // ответ был не Джарвису: ни слово активации, ни начало следующего разговора его не услышат
+                        e.reset_wake.store(true, Ordering::Relaxed);
+                        e.st.lock().unwrap().ring.clear();
+                        activity = InputActivity::default();
+                        batch.reset();
+                    }
                     let training_enabled = e.host.wake_training();
                     if let Some(replacement)=e.listener.take_reload(&e.data,&e.store,training_enabled){det=replacement;}
                     let (live, busy, muted_input, input) = {
@@ -2007,7 +2021,7 @@ impl Engine {
     /// Идёт ли разговор (или он открывается).
     pub fn talking(&self) -> bool {
         let st = self.st.lock().unwrap();
-        st.busy || st.live.is_some() || self.saying.load(Ordering::Relaxed)
+        st.busy || st.live.is_some() || self.saying.load(Ordering::Relaxed) || self.answering()
     }
 
     /// Идёт активный (не прерванный) разговор с моделью.
@@ -2034,7 +2048,83 @@ impl Engine {
             let st = self.st.lock().unwrap();
             !st.aborted && (st.busy || st.live.is_some())
         };
-        talking || self.saying.load(Ordering::Relaxed) || self.player.playing()
+        talking || self.saying.load(Ordering::Relaxed) || self.player.playing() || self.answering()
+    }
+
+    /// Слушаем ли ответ на вопрос, заданный по API.
+    pub fn answering(&self) -> bool {
+        self.answer_tap.lock().unwrap().is_some()
+    }
+
+    /// Кадр микрофона в открытый сеанс ответа. false — сеанса нет, кадр идёт обычным путём.
+    fn feed_answer(&self, pcm: &[i16]) -> bool {
+        let mut tap = self.answer_tap.lock().unwrap();
+        let Some(tx) = tap.as_ref() else { return false };
+        // не успевает — кадр пропускаем, микрофонный поток никого не ждёт
+        if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) = tx.try_send(pcm.to_vec()) {
+            *tap = None;
+            return false;
+        }
+        drop(tap);
+        self.leds.hear(peak(pcm) / 9000.0);
+        true
+    }
+
+    /// Выслушать ответ человека и вернуть его текстом. Джарвис на него не отвечает и команд из него не выполняет.
+    /// Останавливается вместе с разговором: «стоп», кнопка, «Алиса», новое обращение. Брошенный future всё закрывает сам.
+    pub(crate) async fn listen_answer(
+        self: &Arc<Self>,
+        language: &str,
+        timing: crate::station_stt::ListenTiming,
+        generation: u64,
+    ) -> Result<crate::station_stt::Heard, String> {
+        // хвост вопроса из динамика не должен попасть в ответ
+        let tail = Instant::now() + Duration::from_secs(2);
+        while self.player.playing() && Instant::now() < tail {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep(PLAYBACK_TAIL_GRACE).await;
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<i16>>(1500);
+        {
+            let st = self.st.lock().unwrap();
+            if self.speech_generation() != generation || st.busy || st.live.is_some() {
+                return Ok(crate::station_stt::Heard::Cancelled);
+            }
+            let mut tap = self.answer_tap.lock().unwrap();
+            if tap.is_some() {
+                return Err("Уже слушаю другой ответ".into());
+            }
+            *tap = Some(tx);
+        }
+        struct Closing<'a>(&'a Engine);
+        impl Drop for Closing<'_> {
+            fn drop(&mut self) {
+                *self.0.answer_tap.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                crate::vqe_ctl::set_asr_mode(false);
+                self.0.clear_say_leds(true);
+            }
+        }
+        let _closing = Closing(self);
+        crate::vqe_ctl::set_asr_mode(true);
+        self.leds.set(Mode::Listening);
+        let alive = async {
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            let mut n = 0u32;
+            loop {
+                tick.tick().await;
+                if self.speech_generation() != generation || !self.answering() {
+                    return;
+                }
+                n += 1;
+                if n % 50 == 0 {
+                    self.leds.keep_alive();
+                }
+            }
+        };
+        tokio::select! {
+            got = crate::station_stt::listen(rx, language, timing) => got,
+            _ = alive => Ok(crate::station_stt::Heard::Cancelled),
+        }
     }
 
     /// Начать разговор (по слову, по кнопке в настройках).
@@ -6616,6 +6706,36 @@ mod tests {
         assert!(!unpinned_old.exists());
         assert!(engine.ha_phrase_file_info(&pinned_name).is_some());
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn answer_tap_takes_the_microphone_and_closes_with_the_session() {
+        let dir = std::env::temp_dir().join(format!("jarvis-answer-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        assert!(!engine.feed_answer(&[1, 2]), "без вопроса микрофон идёт обычным путём");
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        *engine.answer_tap.lock().unwrap() = Some(tx);
+        assert!(engine.answering() && engine.talking() && engine.ducks_music());
+        assert!(!engine.actively_talking(), "это не разговор с ИИ");
+        assert!(engine.feed_answer(&[1, 2]));
+        assert_eq!(rx.recv().await.unwrap(), [1, 2]);
+        drop(rx);
+        assert!(!engine.feed_answer(&[3]), "слушатель ушёл — микрофон возвращается Джарвису");
+        assert!(!engine.answering() && !engine.talking());
+
+        // «стоп» во время вопроса: слушать уже не начинаем
+        let generation = engine.speech_generation();
+        engine.end_chat("тест");
+        let timing = crate::station_stt::ListenTiming {
+            max: std::time::Duration::from_secs(5),
+            pause: std::time::Duration::from_secs(1),
+        };
+        let got = engine.listen_answer("ru", timing, generation).await;
+        assert_eq!(got.unwrap(), crate::station_stt::Heard::Cancelled);
+        assert!(!engine.answering());
         let _ = std::fs::remove_dir_all(dir);
     }
 
