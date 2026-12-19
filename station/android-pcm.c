@@ -12,10 +12,12 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 
 #define SLOTS 6
 #define SLOT_BYTES 3840 /* 40 мс при 48 кГц моно s16 */
+#define STALL_SECONDS 5 /* дольше AudioFlinger не возвращает буфер только при зависшем выводе */
 
 static sem_t free_slots;
 static uint8_t slot[SLOTS][SLOT_BYTES];
@@ -24,6 +26,20 @@ static void on_done(SLAndroidSimpleBufferQueueItf queue, void *ctx) {
     (void)queue;
     (void)ctx;
     sem_post(&free_slots);
+}
+
+/* sem_wait с ограничением: при зависшем звуковом тракте не держим процесс (и пишущего в pipe) вечно */
+static int wait_slot(void) {
+    for (;;) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += STALL_SECONDS;
+        if (sem_timedwait(&free_slots, &until) == 0) return 0;
+        if (errno != EINTR) {
+            fprintf(stderr, "android-pcm: вывод звука не отвечает\n");
+            return -1;
+        }
+    }
 }
 
 #define CHECK(call, what) do { \
@@ -66,17 +82,25 @@ int main(int argc, char **argv) {
     CHECK((*play)->SetPlayState(play, SL_PLAYSTATE_PLAYING), "play state");
 
     unsigned next = 0;
+    uint8_t spare = 0; /* непарный байт чтения: половину отсчёта терять нельзя, иначе весь звук сдвинется на байт */
+    int have_spare = 0;
     for (;;) {
-        sem_wait(&free_slots);
-        ssize_t n = read(0, slot[next], SLOT_BYTES);
+        if (wait_slot() < 0) return 1;
+        size_t off = have_spare ? 1 : 0;
+        if (have_spare) slot[next][0] = spare;
+        ssize_t n = read(0, slot[next] + off, SLOT_BYTES - off);
         if (n < 0 && errno == EINTR) { sem_post(&free_slots); continue; }
         if (n <= 0) { sem_post(&free_slots); break; }
-        n &= ~(ssize_t)1;
-        if (n == 0) { sem_post(&free_slots); continue; }
-        CHECK((*queue)->Enqueue(queue, slot[next], (SLuint32)n), "enqueue");
+        size_t total = (size_t)n + off;
+        have_spare = (int)(total & 1);
+        if (have_spare) spare = slot[next][--total];
+        if (total == 0) { sem_post(&free_slots); continue; }
+        CHECK((*queue)->Enqueue(queue, slot[next], (SLuint32)total), "enqueue");
         next = (next + 1) % SLOTS;
     }
-    for (int i = 0; i < SLOTS; i++) sem_wait(&free_slots);
+    for (int i = 0; i < SLOTS; i++) {
+        if (wait_slot() < 0) return 1;
+    }
     usleep(150000);
     (*play)->SetPlayState(play, SL_PLAYSTATE_STOPPED);
     (*player_obj)->Destroy(player_obj);
