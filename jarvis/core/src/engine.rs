@@ -4527,6 +4527,9 @@ impl Engine {
                 }
                 if !single_reply_finished && !answered && !user_spoke {
                     self.cancel_listening();
+                } else if !single_reply_finished && self.store.with(|s| s.end_chime) {
+                    // слышно, что микрофон закрылся (в тихие часы и при звонке таймера system_cue молчит)
+                    self.system_cue(crate::sounds::Sound::SpotterCancel);
                 }
                 events.ended(if single_reply_finished { "single_reply" } else { "idle" });
                 x.dialog().finish_turn("");
