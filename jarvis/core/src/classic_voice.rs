@@ -113,7 +113,6 @@ impl Classic {
             self.dialog.annotate("колонки",&answer);
             self.speak(context,&answer,generation).await?;
             self.dialog.finish_turn("");
-            if self.dialog.user_turns()==1 && !answer.ends_with('?') { self.dialog.request_close(); }
             return Ok(())
         }
         if crate::fastcmd::is_stop(command){
