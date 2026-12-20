@@ -3,6 +3,9 @@
 # Нужны: собранный пакет в build/release (build-android.sh) и `cd jarvis && cargo build -p jarvis-setup`.
 set -eu
 . "$(dirname "$0")/lib.sh"
+. "$(dirname "$0")/guard.sh"
+guard_check
+guard_check_build "$REPO_ROOT/build/release"
 cd "$REPO_ROOT"
 PORT="${SETUP_PORT:-18765}"
 pkill -f "target/debug/jarvis-setup" 2>/dev/null || true; sleep 1
@@ -21,3 +24,4 @@ d=json.loads(sys.stdin.read(),strict=False)
 print('done=',d.get('done'),'error=',d.get('error') or '-','warning=',d.get('warning') or '-','reboot=',d.get('reboot_needed'))
 print('\n'.join('  | '+l for l in d['lines'][-6:]))"
 pkill -f "target/debug/jarvis-setup" 2>/dev/null || true
+echo "$R" | grep -q '"error":"[^"]' || guard_record_deploy

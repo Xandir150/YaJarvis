@@ -6,7 +6,10 @@
 # Откат: на станции  mv /data/opt/jarvisd/jarvisd.prev /data/opt/jarvisd/jarvisd && sh /data/opt/jarvisd/jarvisd.sh restart
 set -eu
 . "$(dirname "$0")/lib.sh"
+. "$(dirname "$0")/guard.sh"
+guard_check
 BIN="${1:-$REPO_ROOT/build/release/jarvisd-android-arm64}"
+guard_check_build "$(dirname "$BIN")"
 [ -f "$BIN" ] || { echo "нет файла $BIN (сначала build-android.sh)"; exit 1; }
 SUM=$(shasum -a 256 "$BIN" | cut -d' ' -f1)
 echo "ядро: $BIN ($(wc -c < "$BIN" | tr -d ' ') байт, sha256 $(echo "$SUM" | cut -c1-16)…)"
@@ -28,7 +31,7 @@ st_run_file /tmp/station1-push.$$.sh; rm -f /tmp/station1-push.$$.sh
 i=0
 while [ "$i" -lt 20 ]; do
   R=$(curl -s -m 3 "http://$STATION_IP:8080/healthz" || true)
-  case "$R" in *'"ready":true'*) echo "готово: $R"; exit 0;; esac
+  case "$R" in *'"ready":true'*) echo "готово: $R"; guard_record_deploy; exit 0;; esac
   i=$((i + 1)); sleep 2
 done
 echo "jarvisd не ответил за 40 с: проверьте status.sh, при необходимости откатите (см. шапку скрипта)"; exit 1
