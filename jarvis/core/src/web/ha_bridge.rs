@@ -573,6 +573,7 @@ pub async fn listen(State(app): State<App>, Json(req): Json<ListenReq>) -> Respo
         Ok(Heard::Cancelled) => return interrupted(),
         Err(e) => return bad(e),
     };
+    engine.end_chime_cue();
     // в журнал панели, но не в память разговора: `note` отдал бы ответ ИИ Джарвиса
     let turn = engine.journal.new_turn("Вопрос по API", "");
     engine.journal.update(turn, |t| {
