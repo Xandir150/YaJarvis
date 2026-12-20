@@ -67,6 +67,7 @@ impl Classic {
                         actor.interrupted.store(true,Ordering::SeqCst);
                     }
                     for utt in finished {
+                        crate::lat::mark("конец фразы (VAD)");
                         if single_reply {
                             actor.dialog.block_followups();
                         }
@@ -102,6 +103,7 @@ impl Classic {
                 Err(e) => { log::warn!("классический STT ({id}): {e}"); self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); return Err(e); }
             },
         };
+        crate::lat::mark("STT готов");
         let text=response.as_str().or_else(||response["text"].as_str()).unwrap_or("").trim();if text.is_empty(){log::debug!("классический STT ({stt}): пустой результат");return Ok(());}
         self.dialog.on_user_final(text);
         let command = if context.phrase == crate::wake_profiles::DEFAULT_PHRASE { text.to_owned() }
@@ -192,7 +194,9 @@ impl Classic {
             if let Some(answer)=answer{self.dialog.on_bot(&answer);self.speak(context,&answer,generation).await?;self.dialog.finish_turn("");return Ok(());}
         }
         let mut close_after = false;
+        crate::lat::mark("быстрые проверки пройдены, плагины");
         let outcome = context.host.command_outcome(command, None).await;
+        crate::lat::mark("плагины ответили");
         let answer = match outcome {
             crate::plugins::CommandOutcome::Handled(answer) => answer,
             crate::plugins::CommandOutcome::Passthrough => {
@@ -206,10 +210,13 @@ impl Classic {
                         let e = context.profile.effective_llm_engine();
                         if e.is_empty() { "classic" } else { e }
                     };
+                    crate::lat::mark("LLM: старт");
+                    if context.profile.effective_tts_engine()==crate::station_tts::ID{crate::station_tts::prewarm(1);}
                     let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}\n{}\n{extra}{emotion_rule}",context.instructions,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
                         Ok(r) => r,
                         Err(e) => { self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e); return Err(e); }
                     };
+                    crate::lat::mark("LLM: ответ получен");
                     if self.dialog.stop_requested() || self.dialog.close_requested() {
                         self.dialog.finish_turn("");
                         self.close();
@@ -273,7 +280,7 @@ impl Classic {
                     self.dialog.on_bot("Передал Алисе");self.dialog.finish_turn("");return Ok(());
                 } else if let Some(answer) = context.tools.ha_vacuum(command).await {
                     answer
-                } else if let Some(r) = context.tools.fast_smart_home(command).await {
+                } else if let Some(r) = { crate::lat::mark("быстрый путь дома: старт"); let r = context.tools.fast_smart_home(command).await; crate::lat::mark(if r.is_some() { "быстрый путь дома: попал" } else { "быстрый путь дома: мимо" }); r } {
                     if r.ok && r.silent {
                         if self.generation.load(Ordering::SeqCst) == generation {
                             self.dialog.on_bot(&r.answer);
@@ -294,10 +301,13 @@ impl Classic {
                         let e = context.profile.effective_llm_engine();
                         if e.is_empty() { "classic" } else { e }
                     };
+                    crate::lat::mark("LLM: старт");
+                    if context.profile.effective_tts_engine()==crate::station_tts::ID{crate::station_tts::prewarm(1);}
                     let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}\n{}\n{extra}{emotion_rule}",context.instructions,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
                         Ok(r) => r,
                         Err(e) => { self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e); return Err(e); }
                     };
+                    crate::lat::mark("LLM: ответ получен");
                     if self.dialog.stop_requested() || self.dialog.close_requested() {
                         self.dialog.finish_turn("");
                         self.close();
@@ -401,6 +411,15 @@ impl Classic {
     async fn speak(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
         self.speak_with(context,text,"",generation).await
     }
+    /// Положить кусок звука в плеер (ждёт места в очереди). false — реплику прервали или разговор закрыт.
+    async fn push_pcm(&self,mut pcm:Vec<i16>,generation:u64)->bool{
+        loop {
+            if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst)!=generation{return false;}
+            let Some(tx)=self.out.lock().unwrap().clone() else {return false;};
+            match tx.try_send(pcm){Ok(())=>return true,Err(std::sync::mpsc::TrySendError::Full(data))=>pcm=data,Err(_)=>return false}
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     /// Озвучить реплику; `emotion` — id из списка голоса (пусто — нейтрально).
     async fn speak_with(&self,context:&Context,text:&str,emotion:&str,generation:u64)->Result<(),String>{
         let provider=context.profile.effective_tts_engine();
@@ -419,6 +438,7 @@ impl Classic {
                 )
                 .await;
         }
+        crate::lat::mark("TTS: старт");
         let voice=Self::tts_voice(&context.profile);let voice=voice.as_str();
         let emotion=if emotion.is_empty(){String::new()}else{self.emotions(context).await.into_iter().find(|e|e.id==emotion).map(|e|e.id).unwrap_or_default()};
         let result=match provider {
@@ -441,13 +461,32 @@ impl Classic {
                 }
             },
             crate::station_tts::ID=>{
+                // потоком: звук идёт в плеер по мере прихода, не дожидаясь конца синтеза
                 let fallback=crate::station_tts::Fallback{enabled:context.profile.station_alice_fallback.unwrap_or(true),speaking:self.external_speech.clone()};
-                match crate::station_tts::say(text,voice,&context.settings.language,1.0,&emotion,fallback).await {
-                    Ok(crate::station_tts::Spoken::Pcm(pcm))=>json!({"audio":B64.encode(pcm),"rate":crate::station_tts::RATE}),
-                    // реплику уже произнесла Алиса
-                    Ok(crate::station_tts::Spoken::ByAlice)=>return Ok(()),
-                    Err(e)=>{ self.record_failure(context, crate::station_tts::ID, crate::voice_error::Stage::Connect, &e); return Err(e); }
-                }
+                let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                let synth=crate::station_tts::say_stream(text,voice,&context.settings.language,1.0,&emotion,fallback,tx);
+                let play=async{
+                    let mut carry:Vec<u8>=Vec::new();let mut pending:Vec<i16>=Vec::new();let mut first=true;
+                    while let Some(bytes)=rx.recv().await{
+                        carry.extend_from_slice(&bytes);
+                        let even=carry.len()&!1;
+                        pending.extend(carry[..even].chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])));
+                        carry.drain(..even);
+                        // первый кусок чуть больше (100 мс), чтобы плеер не оголодал на стыке
+                        while pending.len()>=if first{2400}else{1200}{
+                            let n=if first{2400}else{1200};
+                            let chunk:Vec<i16>=pending.drain(..n).collect();
+                            if !self.push_pcm(chunk,generation).await{return;}
+                            if first{first=false;crate::lat::mark("TTS: первый кадр в плеер");}
+                        }
+                    }
+                    if !pending.is_empty()&&!self.push_pcm(pending,generation).await{return;}
+                };
+                let (res,())=tokio::join!(synth,play);
+                return match res{
+                    Ok(_)=>Ok(()),
+                    Err(e)=>{ self.record_failure(context, crate::station_tts::ID, crate::voice_error::Stage::Connect, &e); Err(e)}
+                };
             },
             id=>match context.host.plugin_tts(id,json!({"text":text,"voice":voice,"model":context.profile.tts_model,"language":context.settings.language,"emotion":emotion})).await {
                 Ok(v) => v,
@@ -460,12 +499,14 @@ impl Classic {
         if !matches!(rate,16000|24000|48000) || bytes.len()%2!=0{return Err("Неверный формат TTS".into());}
         let samples:Vec<i16>=bytes.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect();
         let samples=resample_pcm(&samples,rate,24000);
+        crate::lat::mark("TTS: синтез готов, отдаю в плеер");
+        let mut first_sent=false;
         for chunk in samples.chunks(1200){
             let mut pcm=chunk.to_vec();
             loop {
                 if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst)!=generation{return Ok(());}
                 let tx=self.out.lock().unwrap().clone().ok_or("Разговор закрыт")?;
-                match tx.try_send(pcm){Ok(())=>break,Err(std::sync::mpsc::TrySendError::Full(data))=>pcm=data,Err(_)=>return Ok(())}
+                match tx.try_send(pcm){Ok(())=>{if !first_sent{first_sent=true;crate::lat::mark("TTS: первый кадр в плеер");}break},Err(std::sync::mpsc::TrySendError::Full(data))=>pcm=data,Err(_)=>return Ok(())}
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }

@@ -2768,6 +2768,8 @@ impl Engine {
         }
         self.cancel_wake_reply_generation();
         self.reset_wake.store(true, Ordering::Relaxed);
+        crate::lat::start(wake_at);
+        crate::lat::mark("активация (KWS)");
         if by_word {
             log::info!("Джарвис: активация ({source} «{wake_phrase}», ассистент «{resolved_profile_name}», уверенность {prob:.2})");
         } else {
@@ -3802,6 +3804,13 @@ impl Engine {
         {
             let t = self.tools.clone();
             self.rt.spawn(async move { t.prewarm().await });
+        }
+        if p.is_classic() {
+            // распознавание Яндекса понадобится через ~секунду, озвучка позже: соединение и TLS открываем заранее
+            let n = usize::from(p.effective_stt_engine() == crate::station_tts::ID);
+            if n > 0 {
+                self.rt.spawn(async move { crate::station_tts::prewarm(n) });
+            }
         }
         let idle = p.effective_idle_s();
         let mut events = DialogEvents::new(&self.host, &p);

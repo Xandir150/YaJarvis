@@ -47,6 +47,8 @@ const MAX_TEXT_CHARS: usize = 8000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_PCM_BYTES: usize = 24000 * 2 * 600;
+/// Получатель потокового звука закрылся (реплику прервали): это не сбой синтеза.
+const STOPPED: &str = "Воспроизведение прервано";
 
 /// Голоса, проверенные на `TTS.Generate` (id, имя, заметка).
 pub const VOICES: &[(&str, &str, &str)] = &[
@@ -231,6 +233,53 @@ fn friendly_error(raw: &str, voice: &str) -> String {
 }
 
 pub(crate) async fn connect(url: &str) -> Result<WebSocketStream<reqwest::Upgraded>, String> {
+    crate::lat::mark("ws connect: старт");
+    let r = connect_inner(url).await;
+    crate::lat::mark("ws connect: готов");
+    r
+}
+
+type Ws = WebSocketStream<reqwest::Upgraded>;
+
+/// Сколько прогретое соединение считается живым: дольше сервер может его закрыть.
+const POOL_TTL: Duration = Duration::from_secs(12);
+const POOL_MAX: usize = 3;
+static POOL: std::sync::LazyLock<Mutex<Vec<(Instant, Ws)>>> = std::sync::LazyLock::new(Mutex::default);
+
+/// Открыть заранее `n` соединений с сервером Яндекса (в фоне): TLS и рукопожатие уходят из ожидания ответа.
+/// Вызывать в момент, когда речь скоро понадобится (активация, начало запроса к ИИ).
+pub fn prewarm(n: usize) {
+    for _ in 0..n.min(POOL_MAX) {
+        tokio::spawn(async {
+            if let Ok(ws) = connect_inner(URL).await {
+                let mut pool = POOL.lock().unwrap();
+                pool.retain(|(at, _)| at.elapsed() < POOL_TTL);
+                if pool.len() < POOL_MAX {
+                    pool.push((Instant::now(), ws));
+                }
+            }
+        });
+    }
+}
+
+/// Соединение из прогрева, если есть свежее (признак `true`), иначе новое. Прогретое могло закрыться на стороне
+/// сервера: при ошибке до первого ответа вызывающий открывает новое через `connect`.
+pub(crate) async fn connect_pooled(url: &str) -> Result<(Ws, bool), String> {
+    if url == URL {
+        let hit = {
+            let mut pool = POOL.lock().unwrap();
+            pool.retain(|(at, _)| at.elapsed() < POOL_TTL);
+            pool.pop().map(|(_, ws)| ws)
+        };
+        if let Some(ws) = hit {
+            crate::lat::mark("ws connect: взял прогретое");
+            return Ok((ws, true));
+        }
+    }
+    connect(url).await.map(|ws| (ws, false))
+}
+
+async fn connect_inner(url: &str) -> Result<WebSocketStream<reqwest::Upgraded>, String> {
     let client = reqwest::Client::builder()
         .http1_only()
         .connect_timeout(CONNECT_TIMEOUT)
@@ -278,6 +327,7 @@ async fn synthesize_chunk(
     lang: &str,
     speed: f64,
     emotion: Option<&str>,
+    sink: Option<(&tokio::sync::mpsc::UnboundedSender<Vec<u8>>, &AtomicBool)>,
 ) -> Result<Vec<u8>, String> {
     let id = message_id();
     ws.send(Message::text(generate_event(&id, text, voice, lang, speed, emotion)))
@@ -302,6 +352,14 @@ async fn synthesize_chunk(
             },
             Message::Binary(b) => {
                 if b.len() >= 4 && stream == Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]])) {
+                    if let Some((sink, sent)) = sink {
+                        // потоковый режим: кадр уходит в плеер сразу
+                        if b.len() > 4 {
+                            sink.send(b[4..].to_vec()).map_err(|_| STOPPED.to_string())?;
+                            sent.store(true, Ordering::SeqCst);
+                        }
+                        continue;
+                    }
                     pcm.extend_from_slice(&b[4..]);
                     if pcm.len() > MAX_PCM_BYTES {
                         return Err("Синтез Яндекса вернул слишком длинную речь".into());
@@ -340,10 +398,19 @@ async fn synthesize_at(
     let lang = lang_tag(language);
     // эмоция уходит на сервер только если она есть в списке голоса
     let emotion = emotions(voice).into_iter().find(|e| e.id == emotion).map(|e| e.id);
-    let mut ws = connect(url).await?;
+    let (mut ws, pooled) = connect_pooled(url).await?;
     let mut pcm = Vec::new();
     for part in split_text(&text, CHUNK_CHARS) {
-        pcm.extend(synthesize_chunk(&mut ws, &part, voice, lang, speed, emotion.as_deref()).await?);
+        let chunk = match synthesize_chunk(&mut ws, &part, voice, lang, speed, emotion.as_deref(), None).await {
+            Ok(c) => c,
+            // прогретое соединение успело закрыться: один раз пробуем на новом
+            Err(_) if pooled && pcm.is_empty() => {
+                ws = connect(url).await?;
+                synthesize_chunk(&mut ws, &part, voice, lang, speed, emotion.as_deref(), None).await?
+            }
+            Err(e) => return Err(e),
+        };
+        pcm.extend(chunk);
     }
     let _ = ws.close(None).await;
     if pcm.len() < 2 {
@@ -519,6 +586,117 @@ async fn say_at(
         return Err("Некорректное имя голоса".into());
     }
     via_alice(alice, text, voice, &fb).await.map(|()| Spoken::ByAlice)
+}
+
+/// Что вышло при потоковой озвучке.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Streamed {
+    /// Звук ушёл в канал (возможно, не весь, если соединение оборвалось посреди реплики).
+    Played,
+    /// Реплику уже произнесла Алиса.
+    ByAlice,
+}
+
+/// Как `synthesize_at`, но звук отдаётся в `sink` по мере прихода, не дожидаясь конца синтеза.
+async fn synthesize_stream_at(
+    url: &str,
+    text: &str,
+    voice: &str,
+    language: &str,
+    speed: f64,
+    emotion: &str,
+    sink: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    sent: &AtomicBool,
+) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Нечего озвучивать".into());
+    }
+    let voice = if voice.trim().is_empty() { DEFAULT_VOICE } else { voice.trim() };
+    if !valid_voice(voice) {
+        return Err("Некорректное имя голоса".into());
+    }
+    let text: String = text.chars().take(MAX_TEXT_CHARS).collect();
+    let speed = if speed.is_finite() { speed.clamp(0.5, 2.0) } else { 1.0 };
+    let lang = lang_tag(language);
+    let emotion = emotions(voice).into_iter().find(|e| e.id == emotion).map(|e| e.id);
+    let (mut ws, pooled) = connect_pooled(url).await?;
+    for part in split_text(&text, CHUNK_CHARS) {
+        let args = (&part[..], voice, lang, speed, emotion.as_deref());
+        let first = synthesize_chunk(&mut ws, args.0, args.1, args.2, args.3, args.4, Some((sink, sent))).await;
+        match first {
+            Ok(_) => {}
+            Err(_) if pooled && !sent.load(Ordering::SeqCst) => {
+                ws = connect(url).await?;
+                synthesize_chunk(&mut ws, args.0, args.1, args.2, args.3, args.4, Some((sink, sent))).await?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let _ = ws.close(None).await;
+    if !sent.load(Ordering::SeqCst) {
+        return Err("Синтез Яндекса вернул пустой звук".into());
+    }
+    Ok(())
+}
+
+/// Озвучить `text` потоком: PCM s16le `RATE` Гц уходит в `sink` кусками, пока идёт синтез. Запасной путь через
+/// Алису и откат на неё, как у `say`; если звук уже пошёл, оборванную реплику Алисой не дублируем.
+#[allow(clippy::too_many_arguments)]
+pub async fn say_stream(
+    text: &str,
+    voice: &str,
+    language: &str,
+    speed: f64,
+    emotion: &str,
+    fb: Fallback,
+    sink: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+) -> Result<Streamed, String> {
+    say_stream_at(URL, crate::alice::IPC_ADDR.parse().unwrap(), &COOLDOWN, text, voice, language, speed, emotion, fb, sink).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn say_stream_at(
+    url: &str,
+    alice: SocketAddr,
+    cooldown: &Cooldown,
+    text: &str,
+    voice: &str,
+    language: &str,
+    speed: f64,
+    emotion: &str,
+    fb: Fallback,
+    sink: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+) -> Result<Streamed, String> {
+    let voice = if voice.trim().is_empty() { DEFAULT_VOICE } else { voice.trim() };
+    let sent = AtomicBool::new(false);
+    if !fb.enabled || !cooldown.direct_blocked(Instant::now()) {
+        match synthesize_stream_at(url, text, voice, language, speed, emotion, &sink, &sent).await {
+            Ok(()) => {
+                if fb.enabled && cooldown.recovered() {
+                    log::info!("Голос станции: прямой синтез Яндекса снова доступен");
+                }
+                return Ok(Streamed::Played);
+            }
+            Err(e) if e == STOPPED => return Ok(Streamed::Played),
+            Err(e) if is_request_error(&e) || !fb.enabled => return Err(e),
+            Err(e) if sent.load(Ordering::SeqCst) => {
+                log::warn!("Голос станции: синтез оборвался посреди реплики ({e})");
+                return Ok(Streamed::Played);
+            }
+            Err(e) => {
+                cooldown.failed(Instant::now());
+                log::warn!("Голос станции: прямой синтез недоступен ({e}), говорю через Алису");
+            }
+        }
+    }
+    if text.trim().is_empty() {
+        return Err("Нечего озвучивать".into());
+    }
+    if !valid_voice(voice) {
+        return Err("Некорректное имя голоса".into());
+    }
+    via_alice(alice, text, voice, &fb).await.map(|()| Streamed::ByAlice)
 }
 
 /// Запрос в формате озвучивающих плагинов (`text`, `voice`, `language`, `speed`, `emotion`) → `{audio, rate}` в base64.

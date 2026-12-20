@@ -114,7 +114,25 @@ async fn transcribe_at(url: &str, pcm: &[i16], language: &str, result_timeout: D
     if pcm.len() > RATE * MAX_SECONDS {
         return Err("Реплика слишком длинная для распознавания".into());
     }
-    let mut ws = crate::station_tts::connect(url).await.map_err(|e| e.replace("синтезом", "распознаванием"))?;
+    let fix = |e: String| e.replace("синтезом", "распознаванием");
+    let (ws, pooled) = crate::station_tts::connect_pooled(url).await.map_err(fix)?;
+    let first = transcribe_on(ws, pcm, language, result_timeout).await;
+    match first {
+        // прогретое соединение могло закрыться на стороне сервера: один раз повторяем на новом
+        Err(_) if pooled => {
+            let ws = crate::station_tts::connect(url).await.map_err(fix)?;
+            transcribe_on(ws, pcm, language, result_timeout).await
+        }
+        other => other,
+    }
+}
+
+async fn transcribe_on(
+    mut ws: tokio_tungstenite::WebSocketStream<reqwest::Upgraded>,
+    pcm: &[i16],
+    language: &str,
+    result_timeout: Duration,
+) -> Result<String, String> {
     let closed = || "Распознавание Яндекса закрыло соединение".to_string();
     ws.send(Message::text(recognize_event(&crate::station_tts::message_id(), lang_tag(language))))
         .await
@@ -126,6 +144,7 @@ async fn transcribe_at(url: &str, pcm: &[i16], language: &str, result_timeout: D
         ws.send(Message::binary(frame)).await.map_err(|_| closed())?;
     }
     ws.send(Message::text(end_event())).await.map_err(|_| closed())?;
+    crate::lat::mark("STT: аудио отправлено");
     loop {
         let next = tokio::time::timeout(result_timeout, ws.next())
             .await
@@ -261,6 +280,7 @@ async fn spot_phrase_at(
                             Verdict::Hit(phrase) => Some(phrase),
                             _ => {
                                 if !text.is_empty() {
+                                    crate::lat::mark("быстрые фразы: итог потокового ASR");
                                     log::info!("быстрые фразы: «{text}» не фраза из сценариев");
                                 }
                                 None
