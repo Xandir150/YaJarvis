@@ -84,6 +84,10 @@ impl Voice {
                 msg[key] = text.into();
             }
         }
+        if args["followup"] == true {
+            // слова после ответа: Tehdom отдаёт их со следующим вопросом
+            msg["followup"] = true.into();
+        }
         self.out.try_send(msg).map_err(|_| "Нет связи с сервером".to_string())?;
         Ok(true.into())
     }

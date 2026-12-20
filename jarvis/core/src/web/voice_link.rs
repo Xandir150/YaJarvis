@@ -36,13 +36,43 @@ pub fn spawn(app: &App) {
                     let mut result = run(&app, &request).await;
                     log::info!("Tehdom: просьба «{}» — {}", action(&request), result["status"].as_str().unwrap_or(""));
                     result["request_id"] = request["request_id"].clone();
+                    let answered = request["action"] == "ask" && result["status"] == "answered";
                     if let Err(e) = app.engine.tools.ha_voice_result(result).await {
                         log::info!("Tehdom: ответ на просьбу не отправлен: {e}");
+                    } else if answered {
+                        followup(&app, &request).await;
                     }
                 });
             }
         }
     });
+}
+
+/// Сколько после отправленного ответа колонка ещё слушает продолжение, с.
+const FOLLOWUP_S: f64 = 20.0;
+
+/// Ответ уже ушёл в Tehdom; если человек доскажет мысль, слова уходят отдельным результатом `followup: true`
+/// (Tehdom отдаёт их со следующим вопросом). Тихо: ничего не говорим и не играем.
+async fn followup(app: &App, request: &Value) {
+    use crate::station_stt::{Heard, ListenTiming};
+    let secs = request["followup_seconds"].as_f64().filter(|s| s.is_finite()).unwrap_or(FOLLOWUP_S).clamp(0.0, 60.0);
+    let Some(id) = request["request_id"].as_str().filter(|_| secs >= 1.0) else { return };
+    let engine = app.engine.clone();
+    let Ok(_turn) = app.ha_announce_lock.clone().try_lock_owned() else { return };
+    if engine.mic.is_muted() || !engine.mic.online() || engine.talking() || engine.timers.is_ringing() {
+        return;
+    }
+    let generation = engine.speech_generation();
+    let timing = ListenTiming { max: Duration::from_secs_f64(secs), pause: Duration::from_secs(8) };
+    if let Ok(Heard::Answer(text)) = engine.listen_answer("ru", timing, generation).await
+        && !text.trim().is_empty()
+    {
+        log::info!("Tehdom: продолжение ответа получено");
+        let result = json!({"request_id": id, "status": "answered", "answer": text, "followup": true});
+        if let Err(e) = app.engine.tools.ha_voice_result(result).await {
+            log::info!("Tehdom: продолжение не отправлено: {e}");
+        }
+    }
 }
 
 fn action(request: &Value) -> &'static str {
