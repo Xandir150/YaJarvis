@@ -142,7 +142,6 @@ impl Classic {
             self.dialog.annotate("подсветка", &answer);
             if self.dialog.user_turns()==1 && !answer.starts_with("На этой колонке нет") {
                 self.play_confirmation(context,command,generation).await?;
-                self.dialog.request_close();
             } else {
                 self.speak(context, &answer, generation).await?;
             }
@@ -183,7 +182,6 @@ impl Classic {
                 self.speak(context,&answer,generation).await?;
             }
             self.dialog.finish_turn("");
-            if self.dialog.user_turns()==1 && !answer.ends_with('?') { self.dialog.request_close(); }
             return Ok(());
         }
         if let Some(question)=crate::fastcmd::clarification(command) {
@@ -261,7 +259,6 @@ impl Classic {
                         self.dialog.on_bot(&answer);
                         self.play_sound(cue, generation).await?;
                         self.dialog.finish_turn("");
-                        if self.dialog.user_turns()==1 { self.dialog.request_close(); }
                     }
                     return Ok(());
                 } else if let Some(cmd) = (!context.settings.standalone_no_alice)
@@ -286,7 +283,6 @@ impl Classic {
                             self.dialog.on_bot(&r.answer);
                             self.play_confirmation(context,command,generation).await?;
                             self.dialog.finish_turn("");
-                            if self.dialog.user_turns()==1 { self.dialog.request_close(); }
                         }
                         return Ok(());
                     }
@@ -461,26 +457,25 @@ impl Classic {
                 }
             },
             crate::station_tts::ID=>{
-                // потоком: звук идёт в плеер по мере прихода, не дожидаясь конца синтеза
                 let fallback=crate::station_tts::Fallback{enabled:context.profile.station_alice_fallback.unwrap_or(true),speaking:self.external_speech.clone()};
                 let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                 let synth=crate::station_tts::say_stream(text,voice,&context.settings.language,1.0,&emotion,fallback,tx);
+                // Проигрываем целиком, когда синтез закончен: если отдавать кадры по мере прихода, очередь плеера
+                // может опустеть между ними, защита от эха снимается, и колонка слышит и обрывает саму себя.
                 let play=async{
-                    let mut carry:Vec<u8>=Vec::new();let mut pending:Vec<i16>=Vec::new();let mut first=true;
+                    let mut carry:Vec<u8>=Vec::new();let mut all:Vec<i16>=Vec::new();
                     while let Some(bytes)=rx.recv().await{
                         carry.extend_from_slice(&bytes);
                         let even=carry.len()&!1;
-                        pending.extend(carry[..even].chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])));
+                        all.extend(carry[..even].chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])));
                         carry.drain(..even);
-                        // первый кусок чуть больше (100 мс), чтобы плеер не оголодал на стыке
-                        while pending.len()>=if first{2400}else{1200}{
-                            let n=if first{2400}else{1200};
-                            let chunk:Vec<i16>=pending.drain(..n).collect();
-                            if !self.push_pcm(chunk,generation).await{return;}
-                            if first{first=false;crate::lat::mark("TTS: первый кадр в плеер");}
-                        }
                     }
-                    if !pending.is_empty()&&!self.push_pcm(pending,generation).await{return;}
+                    crate::lat::mark("TTS: синтез готов, отдаю в плеер");
+                    let mut first=true;
+                    for chunk in all.chunks(1200){
+                        if !self.push_pcm(chunk.to_vec(),generation).await{return;}
+                        if first{first=false;crate::lat::mark("TTS: первый кадр в плеер");}
+                    }
                 };
                 let (res,())=tokio::join!(synth,play);
                 return match res{
