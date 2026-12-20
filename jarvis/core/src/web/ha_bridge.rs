@@ -467,7 +467,8 @@ const LISTEN_DEFAULT_S: f64 = 30.0;
 const LISTEN_MIN_S: f64 = 3.0;
 const LISTEN_MAX_S: f64 = 120.0;
 /// Пауза, после которой ответ считается законченным, с.
-const PAUSE_DEFAULT_S: f64 = 1.5;
+const PAUSE_DEFAULT_S: f64 = 8.0;
+const PAUSE_MAX_S: f64 = 15.0;
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -494,7 +495,7 @@ impl ListenReq {
                 self.start_timeout_s.or(self.listen_seconds).unwrap_or(LISTEN_DEFAULT_S).clamp(LISTEN_MIN_S, LISTEN_MAX_S),
             ),
             pause: Duration::from_secs_f64(
-                self.end_silence_s.or(self.pause_seconds).unwrap_or(PAUSE_DEFAULT_S).clamp(0.5, 5.0),
+                self.end_silence_s.or(self.pause_seconds).unwrap_or(PAUSE_DEFAULT_S).clamp(0.5, PAUSE_MAX_S),
             ),
         }
     }
@@ -1430,7 +1431,7 @@ pub(crate) mod tests {
     fn listen_time_has_a_default_and_limits() {
         let timing = |v: Value| serde_json::from_value::<ListenReq>(v).unwrap().timing();
         let t = timing(json!({}));
-        assert_eq!((t.max, t.pause), (Duration::from_secs(30), Duration::from_millis(1500)));
+        assert_eq!((t.max, t.pause), (Duration::from_secs(30), Duration::from_secs(8)));
         let t = timing(json!({"start_timeout_s": 40, "end_silence_s": 1, "listen_seconds": 10}));
         assert_eq!((t.max, t.pause), (Duration::from_secs(40), Duration::from_secs(1)));
         let t = timing(json!({"listen_seconds": 45, "pause_seconds": 3}));
