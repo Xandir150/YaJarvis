@@ -29,8 +29,8 @@
   ];
   const BASE_CHECKS = 3;
 
-  function sampleLabel(index) {
-    return index < positives ? `Фраза ${index + 1}` : `Фон ${index - positives + 1}`;
+  function sampleLabel(index, word) {
+    return index < positives ? `«${word}» ${index + 1}` : `Фон ${index - positives + 1}`;
   }
 
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -65,13 +65,13 @@
   let phraseInput = $state();
   let samples = $state.raw([]);
   let selected = $state(0);
-  let badSample = $state(null);
   let prompt = $state("");
   let previewUrl = $state("");
   let audio = $state();
   let trained = $state.raw(null);
   let testResult = $state("");
   let active = $state(false);
+  let badSample = $state(null);
 
   let pluginReady = $derived(Boolean(plugin?.enabled && plugin?.running));
   let ready = $derived(pluginReady && mic);
@@ -132,7 +132,6 @@
       await action();
     } catch (error) {
       if (signal.aborted) return;
-      // Сервер указывает на плохую запись («Фраза 4»): вернуть к ней, остальные записи сохраняются.
       const match = operation === "train" && /(?:«Фраза |В записи )(\d+)/iu.exec(error.message);
       if (match && +match[1] >= 1 && +match[1] <= positives) {
         badSample = +match[1] - 1;
@@ -211,7 +210,7 @@
       prompt = "Приготовьтесь…";
       try {
         const pcm = await recordWakeSample(signal, 700, () => {
-          prompt = index < positives ? `Говорите «${word}»` : "Говорите обычную фразу";
+          prompt = index < positives ? `Говорите «${word}»` : `Говорите любую фразу, но не «${word}»`;
         });
         signal.throwIfAborted();
         const list = samples.slice();
@@ -251,7 +250,7 @@
       try {
         const pcm = await recordWakeSample(signal, 800, () => { testResult = `Говорите «${trained.phrase}»`; });
         const result = await upload("POST", "/api/train/wake/test/" + encodeURIComponent(trained.id), pcm, { signal });
-        testResult = result.detected ? "Фраза распознана. Модель работает." : "Не распознана. Попробуйте ещё раз, а если снова нет — улучшите фразу.";
+        testResult = result.detected ? `«${trained.phrase}» распознана. Модель работает.` : "Не распознана. Попробуйте ещё раз, а если снова нет — улучшите фразу.";
       } catch (error) {
         if (!signal.aborted) testResult = error.message;
       }
@@ -266,7 +265,7 @@
       data = { ...data, selected: trained.id };
       active = true;
       await reload();
-      toast("Фраза включена");
+      toast(`«${trained.phrase}» включена`);
     });
   }
 
@@ -275,7 +274,6 @@
     const base = trained;
     samples = [];
     selected = 0;
-    badSample = null;
     testResult = "";
     mode = nextMode;
     if (nextMode === "improve" && base) {
@@ -286,6 +284,7 @@
       phrase = "";
     }
     trained = null;
+    badSample = null;
     step = "phrase";
   }
 
@@ -310,7 +309,7 @@
       results.set(profile.id, "Пока нельзя удалить фразу. " + steps.join(" "));
       return;
     }
-    if (!confirm(`Удалить фразу «${profile.phrase}»?`)) return;
+    if (!confirm(`Удалить модель «${profile.phrase}»?`)) return;
     void run("remove", async () => {
       await api("DELETE", PROFILES + "/" + encodeURIComponent(profile.id));
       if (signal.aborted) return;
@@ -326,7 +325,7 @@
       try {
         const pcm = await recordWakeSample(signal, 800, () => results.set(profile.id, `Говорите «${profile.phrase}»`));
         const result = await upload("POST", "/api/train/wake/test/" + encodeURIComponent(profile.id), pcm, { signal });
-        results.set(profile.id, result.detected ? "Фраза распознана" : "Фраза не распознана");
+        results.set(profile.id, result.detected ? `«${profile.phrase}» распознана` : `«${profile.phrase}» не распознана`);
       } catch (error) {
         if (!signal.aborted) results.set(profile.id, error.message);
       }
@@ -457,21 +456,18 @@
   {:else if step === "record"}
     <div class={styles.panel}>
       <h3>Запись голоса</h3>
-      <p class="note">Записи идут по очереди, по одной: сначала 10 раз скажите «{phrase.trim()}», потом 3 раза любую обычную фразу без этого слова (это «фон», по нему колонка учится не срабатывать зря). Колонка должна молчать.</p>
+      <p class="note">Записи идут по очереди, по одной: сначала 10 раз скажите «{phrase.trim()}», потом 3 раза любую другую фразу без слова «{phrase.trim()}» (это «фон», по нему колонка учится не срабатывать зря). Колонка должна молчать.</p>
       <progress class="bar" max={totalSamples} value={samples.length} aria-label="Записано {samples.length} из {totalSamples}"></progress>
-      {#if badSample !== null && !busy}
-        <p class="err" role="alert">«{sampleLabel(badSample)}» — перезапишите с короткой паузой до и после. Остальные записи сохранены.</p>
-      {/if}
       <p class={styles.instruction} role="status">
         {#if busy === "record"}{prompt}
         {:else if complete}Все {totalSamples} записей готовы.
-        {:else if next < positives}Фраза {next + 1} из {positives}: {positiveTips[next]}
+        {:else if next < positives}«{phrase.trim()}», запись {next + 1} из {positives}: {positiveTips[next]}
         {:else}Фон {next - positives + 1} из {negatives}: {negativeTips[next - positives]}{/if}
       </p>
       <div class={styles.chips} role="group" aria-label="Записи">
         {#each Array.from({ length: totalSamples }, (_, i) => i) as index (index)}
           <button type="button" class={[styles.chip, index >= positives && styles.bg, samples[index] && styles.has, index === selected && samples[index] && styles.sel]}
-            disabled={!samples[index] || !!busy} aria-label={sampleLabel(index) + (samples[index] ? ", записано" : ", не записано")}
+            disabled={!samples[index] || !!busy} aria-label={sampleLabel(index, phrase.trim()) + (samples[index] ? ", записано" : ", не записано")}
             aria-pressed={index === selected && Boolean(samples[index])} onclick={() => listen(index)}>
             {index < positives ? index + 1 : "Ф" + (index - positives + 1)}
           </button>
@@ -479,12 +475,15 @@
       </div>
       <div class="row">
         <button class="btn primary" type="button" disabled={!!busy || complete} onclick={() => record(next)}>
-          {busy === "record" ? "Идёт запись…" : complete ? "Записано" : `Записать ${next < positives ? "фразу" : "фон"} ${next < positives ? next + 1 : next - positives + 1}`}
+          {busy === "record" ? "Идёт запись…" : complete ? "Записано" : next < positives ? `Записать «${phrase.trim()}» ${next + 1}` : `Записать фон ${next - positives + 1}`}
         </button>
         {#if samples[selected]}
-          <button class="btn" type="button" disabled={!!busy} onclick={() => record(selected)}>Перезаписать «{sampleLabel(selected)}»</button>
+          <button class="btn" type="button" disabled={!!busy} onclick={() => record(selected)}>Перезаписать {sampleLabel(selected, phrase.trim())}</button>
         {/if}
       </div>
+      {#if badSample !== null && !busy}
+        <p class="err" role="alert">Запись {sampleLabel(badSample, phrase.trim())}: перезапишите с короткой паузой до и после. Остальные записи сохранены.</p>
+      {/if}
       {#if previewUrl}
         <audio bind:this={audio} class={styles.audio} src={previewUrl} controls preload="metadata" aria-label="Прослушать запись"></audio>
       {/if}
@@ -497,7 +496,7 @@
   {:else if step === "train"}
     <div class={styles.panel}>
       <h3>Обучение модели</h3>
-      <p class="note">Фраза «{phrase.trim()}»: {positives} записей слова и {negatives} фоновых. Обучение занимает несколько секунд, колонка в это время продолжает работать.</p>
+      <p class="note">Фраза «{phrase.trim()}»: {positives} записей и {negatives} фоновых. Обучение занимает несколько секунд, колонка в это время продолжает работать.</p>
       <p class="muted" role="status">{busy === "train" ? "Обучаю и проверяю модель…" : "Нажмите «Обучить», когда записи вас устраивают."}</p>
       <div class="row">
         <button class="btn" type="button" disabled={!!busy} onclick={() => (step = "record")}>Назад к записям</button>
@@ -514,10 +513,10 @@
           <span role="status" class="muted">{testResult}</span>
         </div>
         <div class="row">
-          <button class="btn primary" type="button" disabled={!!busy || active} onclick={activate}>{active ? "Фраза включена" : "Сделать активной фразой"}</button>
+          <button class="btn primary" type="button" disabled={!!busy || active} onclick={activate}>{active ? "Фраза включена" : `Включить «${trained?.phrase}»`}</button>
           <a class="btn" href="/profiles">Назначить ассистенту</a>
         </div>
-        <p class="note">«Активная фраза» заменяет стандартное «Джарвис». Свою фразу можно оставить неактивной и отметить в настройках нужного ассистента.</p>
+        <p class="note">«Активная фраза» заменяет стандартное «Джарвис» на «{trained.phrase}». Фразу можно оставить неактивной и отметить в настройках нужного ассистента.</p>
       {/if}
       <div class={styles.next}>
         <b>Что дальше</b>
