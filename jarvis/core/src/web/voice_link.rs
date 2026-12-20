@@ -83,7 +83,12 @@ async fn run(app: &App, request: &Value) -> Value {
             }
         }
         Some("ask") => {
-            args["listen_seconds"] = request["listen_seconds"].as_f64().into();
+            // Tehdom присылает listen_seconds с карточки (раньше 20 с): ждать начала ответа не меньше 30 с,
+            // человек может ответить не сразу. Явный start_timeout_s главнее.
+            args["listen_seconds"] = request["listen_seconds"].as_f64().map(|s| s.max(30.0)).into();
+            args["start_timeout_s"] = request["start_timeout_s"].as_f64().into();
+            args["pause_seconds"] = request["pause_seconds"].as_f64().into();
+            args["end_silence_s"] = request["end_silence_s"].as_f64().into();
             let Ok(req) = serde_json::from_value(args) else { return failed("Неверная просьба") };
             match tokio::time::timeout(limit, ha_bridge::listen(State(app.clone()), Json(req))).await {
                 Ok(response) => ask_result(read(response).await),

@@ -463,7 +463,7 @@ pub async fn ask(State(app): State<App>, Json(v): Json<Value>) -> Response {
 }
 
 /// Сколько слушать ответ, если в запросе не сказано, с.
-const LISTEN_DEFAULT_S: f64 = 20.0;
+const LISTEN_DEFAULT_S: f64 = 30.0;
 const LISTEN_MIN_S: f64 = 3.0;
 const LISTEN_MAX_S: f64 = 120.0;
 /// Пауза, после которой ответ считается законченным, с.
@@ -477,6 +477,10 @@ pub struct ListenReq {
     pub profile: String,
     pub listen_seconds: Option<f64>,
     pub pause_seconds: Option<f64>,
+    /// То же, что `listen_seconds`: сколько ждать НАЧАЛА ответа (человек может ответить не сразу).
+    pub start_timeout_s: Option<f64>,
+    /// То же, что `pause_seconds`: тишина после конца фразы, по которой ответ считается законченным.
+    pub end_silence_s: Option<f64>,
     pub language: String,
     pub volume: Option<i64>,
     pub chime: bool,
@@ -486,8 +490,12 @@ pub struct ListenReq {
 impl ListenReq {
     fn timing(&self) -> crate::station_stt::ListenTiming {
         crate::station_stt::ListenTiming {
-            max: Duration::from_secs_f64(self.listen_seconds.unwrap_or(LISTEN_DEFAULT_S).clamp(LISTEN_MIN_S, LISTEN_MAX_S)),
-            pause: Duration::from_secs_f64(self.pause_seconds.unwrap_or(PAUSE_DEFAULT_S).clamp(0.5, 5.0)),
+            max: Duration::from_secs_f64(
+                self.start_timeout_s.or(self.listen_seconds).unwrap_or(LISTEN_DEFAULT_S).clamp(LISTEN_MIN_S, LISTEN_MAX_S),
+            ),
+            pause: Duration::from_secs_f64(
+                self.end_silence_s.or(self.pause_seconds).unwrap_or(PAUSE_DEFAULT_S).clamp(0.5, 5.0),
+            ),
         }
     }
 }
@@ -1422,7 +1430,9 @@ pub(crate) mod tests {
     fn listen_time_has_a_default_and_limits() {
         let timing = |v: Value| serde_json::from_value::<ListenReq>(v).unwrap().timing();
         let t = timing(json!({}));
-        assert_eq!((t.max, t.pause), (Duration::from_secs(20), Duration::from_millis(1500)));
+        assert_eq!((t.max, t.pause), (Duration::from_secs(30), Duration::from_millis(1500)));
+        let t = timing(json!({"start_timeout_s": 40, "end_silence_s": 1, "listen_seconds": 10}));
+        assert_eq!((t.max, t.pause), (Duration::from_secs(40), Duration::from_secs(1)));
         let t = timing(json!({"listen_seconds": 45, "pause_seconds": 3}));
         assert_eq!((t.max, t.pause), (Duration::from_secs(45), Duration::from_secs(3)));
         let t = timing(json!({"listen_seconds": 100000, "pause_seconds": 0}));
