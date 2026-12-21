@@ -92,11 +92,11 @@
 </section>
 
 {#if data}
-  <section class="sec">
-    <div class="sec-h">
-      <h2>Пики ниже порога</h2>
-      <p>Оценки от 80% порога, после которых детектор не сработал. Хранятся до перезапуска.</p>
-    </div>
+  <details class="sec">
+    <summary class="sec-h">
+      <h2>Пики ниже порога{data.peaks.length ? ` · ${data.peaks.length}` : ""}</h2>
+      <p>Оценки от 80% порога, после которых детектор не сработал. Нажмите, чтобы раскрыть.</p>
+    </summary>
     <div class="sec-b">
       {#each data.peaks as peak (peak.at_ms)}
         <div class="f">
@@ -108,7 +108,7 @@
         <p class="muted">Пока нет пиков. Произнесите «Джарвис» с обычного расстояния с музыкой и без неё.</p>
       {/each}
     </div>
-  </section>
+  </details>
 {/if}
 
 <style>
