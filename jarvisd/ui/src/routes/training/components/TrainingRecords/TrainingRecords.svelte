@@ -760,7 +760,7 @@
       <ol class="steps">
         <li><b>Скачайте и распакуйте архив.</b> Записи уже разложены по вашим ответам.</li>
         <li><b>Дообучите модель.</b> В распакованной папке установите зависимости командой <code>pip install torch numpy</code> и запустите <code>python finetune.py</code>.</li>
-        <li><b>Загрузите</b> <code>wake_new.bin</code> в разделе «Обучить фразу» с именем «Джарвис». Проверьте и выберите модель в списке.</li>
+        <li><b>Загрузите</b> <code>wake_new.bin</code> наверху этой страницы: шаг «Фраза», вариант «Готовая модель», фраза «Джарвис». Затем проверьте её голосом и включите.</li>
       </ol>
       {#if data.prev_model}
         <div><button class="btn ghost {styles.restore}" type="button" disabled={busy} onclick={restoreModel}>Вернуть прежнюю модель «Джарвис»</button></div>

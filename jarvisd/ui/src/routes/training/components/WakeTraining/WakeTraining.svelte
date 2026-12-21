@@ -163,6 +163,8 @@
     mode = value;
     if (value === "new") {
       phrase = "";
+    } else if (value === "ready") {
+      phrase = defaultPhrase;
     } else {
       pickImprove(improveId || data?.selected || "");
     }
@@ -422,8 +424,24 @@
           <b>Улучшить сохранённую</b>
           <span>Если слышит плохо или часто ошибается</span>
         </button>
+        <button type="button" role="radio" aria-checked={mode === "ready"} class={[styles.mode, mode === "ready" && styles.modeOn]}
+          onclick={() => chooseMode("ready")}>
+          <b>Готовая модель</b>
+          <span>Дообучили на компьютере? Загрузите wake_new.bin</span>
+        </button>
       </div>
-      {#if mode === "improve" && data}
+      {#if mode === "ready"}
+        <div class="f">
+          <label for="wake-phrase">Для какой фразы эта модель</label>
+          <input id="wake-phrase" type="text" maxlength="48" autocomplete="off" bind:value={phrase}>
+          <p class="note">Для файла из архива «Дообучить на компьютере» оставьте «Джарвис».</p>
+        </div>
+        <div class="f">
+          <label for="wake-model">Файл модели (.bin)</label>
+          <input id="wake-model" class={styles.file} type="file" accept=".bin,application/octet-stream" disabled={!!busy || !phrase.trim()} onchange={uploadModel}>
+          <p class="note">После загрузки модель сохранится в списке, дальше проверьте её голосом и включите.</p>
+        </div>
+      {:else if mode === "improve" && data}
         <div class="f">
           <label for="improve-pick">Какую улучшаем</label>
           <select id="improve-pick" value={improveId} onchange={(event) => pickImprove(event.currentTarget.value)}>
@@ -440,17 +458,10 @@
           <p class="note">Подходят длинные чёткие слова из 2–3 слогов: «Пятница», «Оптимус», «Аркадий». Короткие вроде «Эй» или «Дом» колонка будет путать с обычной речью.</p>
         </div>
       {/if}
-      <details class={styles.more}>
-        <summary>Дополнительно: загрузить готовую модель</summary>
-        <div class="f">
-          <label for="wake-model">Загрузить готовую модель для фразы «{phrase.trim() || defaultPhrase}»</label>
-          <input id="wake-model" class={styles.file} type="file" accept=".bin,application/octet-stream" disabled={!!busy} onchange={uploadModel}>
-        </div>
-      </details>
       <div class="row">
         <button class="btn" type="button" onclick={() => (step = "check")}>Назад</button>
-        <button class="btn primary" type="button" disabled={!canAdvanceFromPhrase || !!busy} onclick={goRecord}>Далее</button>
-        {#if !canAdvanceFromPhrase}<span class="note">Введите слово или фразу.</span>{/if}
+        {#if mode !== "ready"}<button class="btn primary" type="button" disabled={!canAdvanceFromPhrase || !!busy} onclick={goRecord}>Далее</button>{/if}
+        {#if mode !== "ready" && !canAdvanceFromPhrase}<span class="note">Введите слово или фразу.</span>{/if}
       </div>
     </div>
   {:else if step === "record"}
