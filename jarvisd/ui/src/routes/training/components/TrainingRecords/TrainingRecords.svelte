@@ -738,11 +738,11 @@
     </div>
   </section>
 
-  <section class="sec">
-    <div class="sec-h">
+  <details class="sec">
+    <summary class="sec-h">
       <h2>Дообучить на компьютере</h2>
-      <p>В архив входят размеченные записи, модель и скрипт дообучения.</p>
-    </div>
+      <p>Для продвинутых: архив с записями и скриптом. Нажмите, чтобы раскрыть.</p>
+    </summary>
     <div class="sec-b {styles.finetune}">
       <div class="row">
         <div class="chips">
@@ -766,7 +766,7 @@
         <div><button class="btn ghost {styles.restore}" type="button" disabled={busy} onclick={restoreModel}>Вернуть прежнюю модель «Джарвис»</button></div>
       {/if}
     </div>
-  </section>
+  </details>
 
   <section class="sec">
     <div class="sec-h"><h2>Все записи</h2></div>
