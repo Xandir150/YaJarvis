@@ -144,6 +144,7 @@
             {/if}
             {#if update.checked}<span>· проверено {update.checked}</span>{/if}
           </small>
+          <small>Через «Файлом…» можно установить новую сборку или откатиться на прошлую версию (скачайте <span class="mono">{update.asset}</span> из релизов GitHub).</small>
         </div>
 
         {#if update.error}
@@ -190,7 +191,7 @@
           <label for="upd-stats">Счётчик установок</label>
           <SettingSelect id="upd-stats" label="Счётчик установок" value={update.stats} disabled={!!pending}
             onchange={setStats} />
-          <small>Оба счётчика используют GitHub. Первый учитывает модель и версию, второй оценивает число разных колонок по общей группе. Серийный номер и хеш устройства остаются на колонке.</small>
+          <small>При первом запуске и обновлении колонка один раз запрашивает пустой файл на GitHub по модели и версии — без IP-адресов, ключей и идентификаторов.</small>
         </div>
       </div>
     </section>

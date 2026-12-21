@@ -164,7 +164,7 @@ fn main() {
         println!("{}", serde_json::to_string(&plugins::compiled_modules()).expect("список модулей"));
         return;
     }
-    if std::env::args().nth(1).as_deref() == Some("version") {
+    if matches!(std::env::args().nth(1).as_deref(), Some("version" | "--version" | "-v" | "-V")) {
         println!("{}", version());
         return;
     }
@@ -366,7 +366,15 @@ async fn run(f: Flags, store: settings::Store) {
     let music = Arc::new(music::Music::default());
     {
         let st = store.clone();
-        music.set_preferred_source(Box::new(move || st.with(|s| s.music_source.clone())));
+        music.set_preferred_source(Box::new(move || {
+            st.with(|s| {
+                if s.music_source == "alice" && s.standalone_no_alice {
+                    String::new()
+                } else {
+                    s.music_source.clone()
+                }
+            })
+        }));
     }
     {
         let (music, st) = (music.clone(), store.clone());
