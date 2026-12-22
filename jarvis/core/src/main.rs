@@ -77,6 +77,7 @@ mod tools;
 mod updates;
 mod telemetry;
 mod vpn;
+mod wake_prep;
 mod vpn_sub;
 mod vqe_ctl;
 mod wake;
@@ -1004,6 +1005,7 @@ async fn run(f: Flags, store: settings::Store) {
     mp3_stream::set_eq(store.with(|s| s.music_eq));
     mp3_stream::set_room(store.with(|s|s.room_eq));
     log::info!("запуск: готовлю веб-панель");
+    wake_prep::start(timers.clone(), store.clone(), host.clone(), engine.clone());
     let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
     app.wifi_setup.spawn_boot_watchdog();
     web::voice_link::spawn(&app);

@@ -53,7 +53,7 @@ pub const MIN_ALARM_VOLUME: u8 = 1;
 pub const MAX_ALARM_VOLUME: u8 = 10;
 pub const DEFAULT_ALARM_VOLUME: u8 = 7;
 /// Сколько звучит сигнал, если его никто не выключил.
-const RING_FOR: Duration = Duration::from_secs(180);
+pub const RING_FOR: Duration = Duration::from_secs(180);
 /// Невыключенный будильник повторяется: столько раз и с такой паузой.
 const ALARM_RETRIES: u8 = 3;
 const ALARM_RETRY_AFTER_S: i64 = 300;
@@ -227,6 +227,10 @@ impl Timers {
         if let Err(e) = result {
             log::warn!("пропущенное: не сохранил: {e}");
         }
+    }
+
+    pub fn has_missed(&self) -> bool {
+        !self.missed.lock().unwrap().is_empty()
     }
 
     /// Ответ на «что я пропустил»; отданное забывается. `None` — спрашивают не об этом.
