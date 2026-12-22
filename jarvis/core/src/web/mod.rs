@@ -17,6 +17,7 @@ mod console;
 pub(crate) mod diagnostics;
 mod device;
 mod wake_profiles;
+mod yandex_login;
 mod training;
 mod ha_bridge;
 pub(crate) mod voice_link;
@@ -283,6 +284,7 @@ pub fn router(app: App) -> Router {
         .route("/api/youtube", put(music::set_cookies).delete(music::clear_cookies))
         .route("/api/youtube/login", post(music::youtube_login).delete(music::youtube_logout))
         .route("/api/youtube/library", get(music::youtube_library))
+        .route("/api/yandex-music/login", post(yandex_login::start).delete(yandex_login::cancel))
         .route("/api/music/library", get(music::library))
         .route("/api/music/playlist/{id}", get(music::playlist))
         .route("/api/youtube/playlist/{id}", get(music::youtube_playlist))
