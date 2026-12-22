@@ -46,6 +46,15 @@ fn whole_home(text: &str) -> bool {
     )) && (!text.contains("комнат") || text.contains("все комнаты") || text.contains("всех комнатах"))
 }
 
+/// «пылесос на базу», «пылесос домой», «стоп пылесос» — команды без глагола.
+fn robot_words_only(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.iter().any(|w| matches!(*w, "пылесос" | "пылесоса" | "пылик" | "робот"))
+        && words.iter().any(|w| matches!(*w, "базу" | "зарядку" | "домой" | "стоп" | "паузу" | "пауза" | "старт"))
+        && words.iter().all(|w| matches!(*w, "пылесос" | "пылесоса" | "пылесосу" | "пылик" | "робот" | "на" | "в" |
+            "базу" | "зарядку" | "домой" | "стоп" | "паузу" | "пауза" | "старт" | "поставь" | "иди"))
+}
+
 pub(crate) fn floor_command(text: &str) -> bool {
     ["помой ", "вымой ", "протри ", "подмети ", "пылесось "].iter().any(|v| text.starts_with(v))
 }
@@ -59,7 +68,10 @@ impl Client {
         if floor_command(&n) {
             return whole_home(&without_rooms(&n, &self.cfg.rooms));
         }
-        if n == "уберись" || (n.starts_with("убери ") && whole_home(&n)) {
+        if matches!(n.as_str(), "уберись" | "пропылесось" | "пылесось") || (n.starts_with("убери ") && whole_home(&n)) {
+            return true;
+        }
+        if robot_words_only(&n) {
             return true;
         }
         if ![
@@ -75,6 +87,8 @@ impl Client {
             "отключи ",
             "прекрати ",
             "продолжи ",
+            "приостанови ",
+            "возобнови ",
             "поставь ",
             "верни ",
             "отправь ",
@@ -110,11 +124,15 @@ impl Client {
         if n.split_whitespace().count() > 18 || text.chars().any(char::is_control) {
             return "Скажи коротко, что сделать с пылесосом.".into();
         }
-        let mut action = if n.contains("на баз") || n.contains("на заряд") {
+        let said = |word: &str| n.split_whitespace().any(|w| w == word);
+        let mut action = if n.contains("на баз") || n.contains("на заряд") || said("домой") {
             "return_to_base"
-        } else if n.contains("пауз") {
+        } else if n.contains("пауз") || said("приостанови") {
             "pause"
-        } else if ["останови ", "выключи ", "выруби ", "отключи ", "прекрати "]
+        } else if n.starts_with("верни ") {
+            // «Верни пылесос» — на базу, а не начинать уборку.
+            "return_to_base"
+        } else if said("стоп") || ["останови ", "выключи ", "выруби ", "отключи ", "прекрати "]
             .iter()
             .any(|v| n.starts_with(v))
         {

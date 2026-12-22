@@ -6,6 +6,7 @@ mod control;
 mod fast;
 mod local;
 mod phrases;
+mod quick;
 mod rooms;
 mod scenes;
 #[cfg(test)]

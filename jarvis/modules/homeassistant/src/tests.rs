@@ -2011,3 +2011,61 @@ async fn model_tehdom_cleaning_does_not_set_a_default_or_widen_scope() {
     ha.request(params(&s, "command", json!("Помой кухню"), rooms)).await.unwrap();
     assert!(s.state.posts.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn quick_phrases_run_scenes_curtains_and_vacuum_without_a_model() {
+    let mut curtain = entity("cover.curtain", "closed");
+    curtain.attributes = json!({"friendly_name": "Шторы спальня"});
+    let mut gate = entity("cover.gate", "closed");
+    gate.attributes = json!({"friendly_name": "Ворота", "device_class": "gate"});
+    let mut film = entity("scene.film", "scening");
+    film.attributes = json!({"friendly_name": "Кино"});
+    let mut morning = entity("scene.morning", "scening");
+    morning.attributes = json!({"friendly_name": "Доброе утро"});
+    let mut open_gate = entity("script.open_gate", "off");
+    open_gate.attributes = json!({"friendly_name": "Открыть ворота"});
+    let mut robot = entity("vacuum.robot", "docked");
+    robot.attributes = json!({"friendly_name": "Пылесос"});
+    let server = server(vec![curtain, gate, film, morning, open_gate, robot]).await;
+    let ha = HomeAssistant::new().unwrap();
+    let say = |text: &str| ha.request(params(&server, "fast", json!(text), vec![]));
+    let last = || server.state.posts.lock().unwrap().last().cloned().unwrap();
+
+    for (text, service, id) in [
+        ("включи сцену кино", "scene/turn_on", "scene.film"),
+        ("включи доброе утро", "scene/turn_on", "scene.morning"),
+        ("задерни шторы", "cover/close_cover", "cover.curtain"),
+        ("раздвинь шторы", "cover/open_cover", "cover.curtain"),
+        ("открой все шторы", "cover/open_cover", "cover.curtain"),
+    ] {
+        let reply = say(text).await.unwrap();
+        assert_eq!(reply["handled"], true, "{text}: {reply}");
+        assert_eq!((last().0.as_str(), last().1["entity_id"].as_str().unwrap()), (service, id), "{text}");
+    }
+    let before = server.state.posts.lock().unwrap().len();
+    assert_eq!(say("выключи все розетки").await.unwrap()["handled"], false, "розеток нет, свет не трогаем");
+    assert_eq!(server.state.posts.lock().unwrap().len(), before);
+    assert_eq!(say("открой шторы наполовину").await.unwrap()["handled"], true);
+    assert_eq!(last().0, "cover/set_cover_position");
+    assert_eq!(last().1["position"], 50);
+    assert!(server.state.posts.lock().unwrap().iter().all(|(_, body)| body["entity_id"] != "cover.gate"));
+
+    let before = server.state.posts.lock().unwrap().len();
+    for text in ["включи сцену открыть ворота", "включи открыть ворота", "открой ворота"] {
+        assert_eq!(say(text).await.unwrap()["handled"], false, "{text}");
+    }
+    assert_eq!(server.state.posts.lock().unwrap().len(), before);
+
+    for (text, service) in [
+        ("пылесос домой", "vacuum/return_to_base"),
+        ("верни пылесос", "vacuum/return_to_base"),
+        ("пылесос на базу", "vacuum/return_to_base"),
+        ("стоп пылесос", "vacuum/stop"),
+        ("приостанови пылесос", "vacuum/pause"),
+        ("пропылесось", "vacuum/start"),
+    ] {
+        let reply = say(text).await.unwrap();
+        assert_eq!(reply["handled"], true, "{text}: {reply}");
+        assert_eq!(last().0, service, "{text}");
+    }
+}

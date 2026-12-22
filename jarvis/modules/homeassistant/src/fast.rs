@@ -84,7 +84,8 @@ fn pick_entities<'a>(
             }
         }
     }
-    let generic_light = is_generic_light(target) || everywhere;
+    // «Все шторы» и «все розетки» — это не свет; пустую цель разбор уже называет светом.
+    let generic_light = is_generic_light(target);
     let generic_cover = is_cover_word(target) && stems(target).len() <= 1;
 
     let mut filtered: Vec<&Entity> = if generic_light {
@@ -291,6 +292,21 @@ async fn apply_batch(c: &Client, items: Vec<Value>) -> Value {
 }
 
 impl Client {
+    /// Ровно одна сцена или скрипт с таким названием (или псевдонимом).
+    async fn fast_scene(&self, entities: &[Entity], said: &str) -> Option<Value> {
+        let hits: Vec<&Entity> = entities
+            .iter()
+            .filter(|e| matches!(e.domain(), "scene" | "script") && !self.is_excluded(e))
+            .filter(|e| !quick::dangerous_name(e.name()))
+            .filter(|e| quick::same_name(e.name(), said)
+                || self.cfg.aliases.iter().any(|a| a.entity_id == e.entity_id && quick::same_name(&a.name, said)))
+            .collect();
+        let [scene] = hits.as_slice() else { return None };
+        let answer = self.control(json!({"entity_id": scene.entity_id, "action": "turn_on"})).await;
+        let ok = !answer_is_error(&answer);
+        Some(json!({"handled": true, "ok": ok, "silent": ok, "answer": answer}))
+    }
+
     pub(crate) async fn fast(&self, text: &str, speaker_room: &str) -> Value {
         if !self.cfg.ready() {
             return json!({"handled": false, "answer": ""});
@@ -347,6 +363,12 @@ impl Client {
             }
         }
 
+        if let Some(said) = quick::scene_request(&bare_text)
+            && let Some(answer) = self.fast_scene(&entities, said).await
+        {
+            return answer;
+        }
+
         // Only HA understands a floor-washing request. Keep the shared
         // parser's safeguards without triggering other vendors' vacuum.start.
         let floor_text;
@@ -356,7 +378,9 @@ impl Client {
         } else {
             text
         };
-        let Some(intent) = parse_intent(input) else {
+        let cover = quick::cover_phrase(&bare_text);
+        let position = cover.as_ref().and_then(|c| c.position);
+        let Some(intent) = parse_intent(cover.as_ref().map_or(input, |c| &c.canonical)) else {
             return json!({"handled": false, "answer": ""});
         };
 
@@ -399,6 +423,13 @@ impl Client {
                     ],
                 );
                 if picked.is_empty() {
+                    // «Включи доброе утро» — сцена, названная без слова «сцена».
+                    let said = bare_text.split_once(' ').map(|(_, rest)| rest);
+                    if on && let Some(said) = said
+                        && let Some(answer) = self.fast_scene(&entities, said).await
+                    {
+                        return answer;
+                    }
                     return json!({"handled": false, "answer": ""});
                 }
                 let action = if on { "turn_on" } else { "turn_off" };
@@ -477,6 +508,7 @@ impl Client {
                     speaker_room,
                     &["cover"],
                 );
+                let picked: Vec<&Entity> = picked.into_iter().filter(|e| !quick::is_gate(e)).collect();
                 if picked.is_empty() {
                     return json!({"handled": false, "answer": ""});
                 }
@@ -487,7 +519,10 @@ impl Client {
                 };
                 let items = picked
                     .into_iter()
-                    .map(|e| json!({"entity_id": e.entity_id, "action": act}))
+                    .map(|e| match position {
+                        Some(p) => json!({"entity_id": e.entity_id, "action": "set_cover_position", "position": p}),
+                        None => json!({"entity_id": e.entity_id, "action": act}),
+                    })
                     .collect();
                 apply_batch(self, items).await
             }

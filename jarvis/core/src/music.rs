@@ -2097,6 +2097,10 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     {
         return simple("resume", "Продолжаю.");
     }
+    // «Стоп пылесос», «приостанови уборку» — это пылесосу, а не плееру.
+    if ["пылесос", "пылик", "уборк"].iter().any(|w| t.contains(w)) && !t.contains("музык") && !t.contains("песн") {
+        return None;
+    }
     if starts(&[
         "пауза",
         "на паузу",
@@ -3329,6 +3333,10 @@ mod tests {
         assert_eq!(command("стоп").unwrap().0, "pause");
         assert!(command("выключи свет").is_none());
         assert!(command("выключи телевизор").is_none());
+        for word in ["стоп пылесос", "останови пылесос", "приостанови уборку"] {
+            assert!(command(word).is_none(), "{word}");
+        }
+        assert_eq!(command("выключи музыку для уборки").unwrap().0, "stop");
         assert_eq!(command("выключи повтор").unwrap().0, "repeat");
         assert_eq!(command("pause").unwrap().0, "pause");
         assert_eq!(command("resume").unwrap().0, "resume");
