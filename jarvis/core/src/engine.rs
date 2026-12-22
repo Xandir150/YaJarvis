@@ -1466,6 +1466,7 @@ impl Engine {
         ) {
             let _ = self.cmds.set(c);
         }
+        self.rt.spawn(crate::offline_notice::prepare(self.data.clone()));
         let alice_models = crate::cmdspot::activation_model_dirs_for("alisa");
         if !alice_models.is_empty() {
             let w = Arc::downgrade(self);
@@ -3908,6 +3909,10 @@ impl Engine {
         if !self.store.with(|s| s.voice_error_alice) {
             return;
         }
+        if crate::offline_notice::offline() {
+            self.announce_offline();
+            return;
+        }
         if self.store.is_night() {
             log::info!("диагностика голоса: ночной режим — короткий сигнал вместо речи Алисы");
             self.earcon(false);
@@ -3950,6 +3955,32 @@ impl Engine {
                     }
                 }
             });
+    }
+
+    /// Без интернета облачный голос молчит: свой двойной тон и заранее озвученная фраза
+    /// (ночью только тон).
+    fn announce_offline(self: &Arc<Self>) {
+        if self.error_speaking.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err() {
+            return;
+        }
+        log::info!("диагностика голоса: нет интернета — локальный сигнал");
+        let engine = self.clone();
+        let spawned = std::thread::Builder::new().name("offline-notice".into()).stack_size(256 * 1024).spawn(move || {
+            let night = engine.store.is_night();
+            let epoch = engine.speech_epoch.load(Ordering::SeqCst);
+            if !engine.talking() {
+                let mut sample = voice_preview::Sample { rate: crate::offline_notice::TONE_RATE, boost: 1.0, pcm: crate::offline_notice::tones() };
+                let _ = engine.play_sample(&sample, epoch, None);
+                if !night && !engine.talking() && let Some(pcm) = crate::offline_notice::phrase(&engine.data) {
+                    sample = voice_preview::Sample { rate: crate::station_tts::RATE as usize, boost: 1.0, pcm };
+                    let _ = engine.play_sample(&sample, epoch, None);
+                }
+            }
+            engine.error_speaking.store(false, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            self.error_speaking.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Один разговор от слова (или кнопки) до тишины.

@@ -62,6 +62,7 @@ mod voice_error;
 mod cloud_voice;
 mod classic_voice;
 mod net;
+mod offline_notice;
 mod plugins;
 mod quasar_state;
 mod rules;
