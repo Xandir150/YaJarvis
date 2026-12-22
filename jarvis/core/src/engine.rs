@@ -2190,14 +2190,15 @@ impl Engine {
         if let Err(e) = result && e != INTERRUPTED { self.earcon(true); }
     }
 
-    /// During ringing only, local VAD and RNNT can hear a duration without a wake word.
-    /// The fast stop detector remains available during decoding.
+    /// Только во время сигнала: «стоп» и «ещё десять минут» без имени и без модели. Где есть
+    /// встроенная модель, распознаёт она; на остальных колонках (Станция 1) — распознавание Яндекса,
+    /// то же, что у штатной Алисы: звук уходит в облако, пока звенит.
     pub fn listen_during_ring(self:&Arc<Self>, item:&crate::timers::Item) {
-        if self.alarm_blocks_voice() || !crate::rnnt::available() {return}
+        if self.alarm_blocks_voice() {return}
+        let local = crate::rnnt::available();
         let me=self.clone();
         let id=item.id.clone();
         let kind = item.kind;
-        let alarm=kind==crate::timers::Kind::Alarm;
         let _=std::thread::Builder::new().name("ring-listen".into()).stack_size(512*1024).spawn(move || {
             let current=||me.timers.ringing_item().is_some_and(|i|i.id==id && i.kind==kind);
             let (sub,rx)=me.mic.subscribe(32);
@@ -2205,37 +2206,103 @@ impl Engine {
                 f32::from_bits(me.input_bg_bits.load(Ordering::Relaxed)),me.store.mic_boost_db());
             let mut capture=fresh();
             let blocked=||me.mic.is_muted() || me.talking() || me.alarm_blocks_voice();
+            // Облачное распознавание идёт в стороне, чтобы не терять кадры микрофона.
+            let (heard_tx,heard_rx)=std::sync::mpsc::channel::<Option<String>>();
+            let mut pending=0usize;
             while current() {
+                while let Ok(heard)=heard_rx.try_recv() {
+                    pending=pending.saturating_sub(1);
+                    if let Some(text)=heard && !blocked() && current()
+                        && let Some(command)=crate::timers::ringing_command(&text)
+                    {
+                        me.apply_ring_command(command,&text);
+                    }
+                }
+                if !current() {break}
                 let frame = match rx.recv_timeout(Duration::from_millis(150)) {
                     Ok(frame) => frame,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(_) => break,
                 };
                 if blocked() {capture=fresh();continue;}
-                let Some(pcm)=capture.feed_chunks(&frame).1.into_iter().next() else {continue};
+                let mut segment=capture.feed_chunks(&frame).1.into_iter().next();
+                // Сигнал без пауз не даёт фразе закончиться: берём окно в пять секунд.
+                if !local && segment.is_none() && capture.local_audio().is_some_and(|(pcm,_)|pcm.len()>=16000*5) {
+                    segment=capture.local_audio().map(|(pcm,_)|pcm.to_vec());
+                    capture=fresh();
+                }
+                let Some(pcm)=segment else {continue};
                 if pcm.len()>16000*6 {continue}
+                if !local {
+                    if pending>=2 {continue}
+                    pending+=1;
+                    let tx=heard_tx.clone();
+                    me.rt.spawn(async move {
+                        let _=tx.send(ring_phrase(&pcm).await);
+                    });
+                    continue;
+                }
                 let heard=me.rt.block_on(crate::rnnt::recognize(&me.data,&pcm));
                 while rx.try_recv().is_ok() {}
                 capture=fresh();
                 let Some(text)=heard else {continue};
                 if blocked() || !current() {continue}
-                let phrase=fastcmd::norm_text(&text);
-                if matches!(phrase.as_str(),"стоп"|"выключи будильник"|"отключи будильник"|"выключи таймер"|"останови таймер"|"выключи сигнал"|"отбой"|"хватит звенеть"|"останови будильник") {
-                    me.dismiss_timer("локальная команда остановки");
-                    break;
+                if let Some(command)=crate::timers::ringing_command(&text) {
+                    me.apply_ring_command(command,&text);
                 }
-                let Some(delay)=crate::timers::ringing_delay(&phrase) else {continue};
-                let cmd=if alarm {format!("отложи будильник на {delay} секунд")} else {format!("продли таймер на {delay} секунд")};
-                let Some(reply)=me.timers.handle_voice(&cmd,&me.store.now()) else {continue};
-                if me.timers.is_ringing() {continue}
-                me.stop_alarm_stream();
-                me.player.interrupt_now();
-                me.journal.note("таймер",&text,&reply);
-                me.speak_local(&reply);
-                break;
             }
             me.mic.unsubscribe(sub);
         });
+    }
+
+    /// «Стоп» или «ещё N минут» для того, что звенит сейчас. `false` — ничего не изменилось.
+    fn apply_ring_command(self:&Arc<Self>, command: crate::timers::RingCommand, heard: &str) -> bool {
+        if self.alarm_blocks_voice() {return false}
+        let delay = match command {
+            crate::timers::RingCommand::Stop => return self.dismiss_timer("локальная команда остановки"),
+            crate::timers::RingCommand::Delay(delay) => delay,
+        };
+        let Some(item)=self.timers.ringing_item() else {return false};
+        let cmd=if item.kind==crate::timers::Kind::Alarm {format!("отложи будильник на {delay} секунд")}
+            else {format!("продли таймер на {delay} секунд")};
+        let Some(reply)=self.timers.handle_voice(&cmd,&self.store.now()) else {return false};
+        if self.timers.is_ringing() {return false}
+        self.stop_alarm_stream();
+        self.player.interrupt_now();
+        self.journal.note("таймер",heard,&reply);
+        self.speak_local(&reply);
+        true
+    }
+
+    /// «Джарвис, стоп» во время сигнала на колонке без встроенной модели: распознаём только эту
+    /// фразу и не открываем разговор. `false` — это не команда сигналу, разговор идёт как обычно
+    /// с тем же накопленным звуком.
+    fn cloud_ring_turn(self: &Arc<Self>, epoch: u64, start: Instant, preroll: &[i16]) -> bool {
+        if crate::rnnt::available() || !self.timers.is_ringing() || self.alarm_blocks_voice() { return false; }
+        let cancelled = || self.mic.is_muted() || self.speech_generation() != epoch || self.st.lock().unwrap().aborted;
+        let mut capture=crate::classic_voice::Capture::local(0.55,
+            f32::from_bits(self.input_bg_bits.load(Ordering::Relaxed)), self.store.mic_boost_db());
+        capture.seed_local(preroll);
+        let mut pos = 0;
+        let pcm = loop {
+            if cancelled() { return false; }
+            let samples = {
+                let st = self.st.lock().unwrap();
+                let new = st.hold.get(pos..).unwrap_or_default().to_vec();
+                pos = st.hold.len();
+                new
+            };
+            if let Some(full) = capture.feed_chunks(&samples).1.into_iter().next() { break full; }
+            if !capture.in_speech() && start.elapsed() > Duration::from_millis(2500) { return false; }
+            if start.elapsed() > Duration::from_secs(5) {
+                let Some((audio, _)) = capture.local_audio() else { return false };
+                break audio.to_vec();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let Some(text) = self.rt.block_on(ring_phrase(&pcm)) else { return false };
+        if cancelled() { return false; }
+        crate::timers::ringing_command(&text).is_some_and(|command| self.apply_ring_command(command, &text))
     }
 
     // The usual conversation receives the original buffered audio on a miss.
@@ -2962,7 +3029,8 @@ impl Engine {
                 } else if let Some(target) = target {
                     e.plugin_wake_turn(target, &clip, epoch);
                     None
-                } else if e.timers.is_ringing() && e.local_command_turn(&wake_phrase, epoch, wake_at, &preroll, false) {
+                } else if e.timers.is_ringing() && (e.local_command_turn(&wake_phrase, epoch, wake_at, &preroll, false)
+                    || (by_word && e.cloud_ring_turn(epoch, wake_at, &preroll))) {
                     // Звонит будильник: «стоп»/«отложи» решает колонка, разговор не нужен.
                     None
                 } else {
@@ -6531,6 +6599,19 @@ pub fn alarm_ramp_gain(elapsed_s: f64, fade_in_s: u16) -> f64 {
     alarm_software_gain(elapsed_s, fade_in_s, false)
 }
 
+/// Распознавание фразы во время сигнала; `None` — не услышали или нет связи.
+async fn ring_phrase(pcm: &[i16]) -> Option<String> {
+    let limit = Duration::from_secs(5);
+    match tokio::time::timeout(Duration::from_secs(7), crate::station_stt::phrase(pcm, "ru", limit)).await {
+        Ok(Ok(text)) => Some(text).filter(|t| !t.trim().is_empty()),
+        Ok(Err(e)) => {
+            log::info!("сигнал: фразу не распознал: {e}");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 fn scale_pcm_into(chunk: &[i16], gain: f64, out: &mut Vec<i16>) {
     out.clear();
     out.extend(
@@ -7275,6 +7356,14 @@ mod tests {
         assert!(engine.dismiss_timer("стоп"));
         assert!(!timers.is_ringing());
         assert!(!engine.dismiss_timer("стоп"));
+
+        // «Ещё десять минут» без имени и без модели продлевает то, что звенит
+        timers.add(crate::timers::Kind::Timer, now.timestamp().as_second() - 1, 5, "".into(), vec![]);
+        assert!(timers.check_due(now.timestamp().as_second(), &now).is_some());
+        let later = crate::timers::ringing_command("ещё десять минут").unwrap();
+        assert!(engine.apply_ring_command(later, "ещё десять минут"));
+        assert!(!timers.is_ringing());
+        assert!(!engine.apply_ring_command(later, "ещё десять минут"));
 
         // Голосовая отмена («выключи таймер») пока он уже звенит тоже сбрасывает ringing
         timers.add(crate::timers::Kind::Timer, now.timestamp().as_second() - 1, 5, "".into(), vec![]);

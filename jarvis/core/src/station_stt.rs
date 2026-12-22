@@ -533,6 +533,11 @@ fn resample(pcm: &[i16], from: usize) -> Vec<i16> {
         .collect()
 }
 
+/// Короткая фраза из PCM 16 кГц — без упаковки в WAV.
+pub async fn phrase(pcm: &[i16], language: &str, limit: Duration) -> Result<String, String> {
+    transcribe_at(crate::station_tts::URL, pcm, language, limit).await
+}
+
 /// Запрос в формате распознающих плагинов (`audio_b64` — WAV, `language`) → `{"text"}`.
 pub async fn recognize(request: &Value) -> Result<Value, String> {
     recognize_at(crate::station_tts::URL, request).await

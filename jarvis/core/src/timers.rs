@@ -1242,6 +1242,51 @@ fn consume_ru_num(words: &[&str]) -> Option<(i64, usize)> {
     Some((a, 1))
 }
 
+/// Что сказали, пока звенит таймер или будильник.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RingCommand {
+    Stop,
+    Delay(i64),
+}
+
+/// Фраза во время сигнала без имени и без модели. Только целая фраза: распознаватель слышит
+/// и сам сигнал, и разговоры в комнате, поэтому одно слово «стоп» внутри речи сигнал не выключает.
+pub fn ringing_command(text: &str) -> Option<RingCommand> {
+    let n = norm(text);
+    let mut words = n.split_whitespace().collect::<Vec<_>>();
+    while matches!(words.first().copied(), Some("эй" | "слушай" | "так" | "ну" | "джарвис" | "jarvis" | "алиса" | "яндекс" | "пожалуйста")) {
+        words.remove(0);
+    }
+    while words.last() == Some(&"пожалуйста") {
+        words.pop();
+    }
+    let phrase = words.join(" ");
+    if matches!(phrase.as_str(),
+        "стоп" | "стоп стоп" | "стоп стоп стоп" | "хватит" | "хватит звенеть" | "хватит звонить" | "отбой" | "тихо"
+            | "замолчи" | "перестань" | "выключи" | "отключи" | "останови" | "выключай"
+            | "выключи будильник" | "отключи будильник" | "останови будильник" | "выключить будильник" | "стоп будильник" | "будильник стоп"
+            | "выключи таймер" | "отключи таймер" | "останови таймер" | "стоп таймер" | "таймер стоп"
+            | "выключи сигнал" | "отключи сигнал" | "останови сигнал" | "выключи звонок") {
+        return Some(RingCommand::Stop);
+    }
+    if matches!(phrase.as_str(),
+        "отложить" | "еще немного" | "еще чуть чуть" | "еще поспать" | "дай еще поспать" | "еще немного поспать"
+            | "еще чуть чуть поспать" | "отложи еще" | "отложи немного") {
+        return Some(RingCommand::Delay(600));
+    }
+    // «дай ещё пять минут», «отложить на десять минут», «ещё десять минут поспать».
+    if words.first() == Some(&"дай") && words.get(1) == Some(&"еще") {
+        words.remove(0);
+    }
+    if words.first() == Some(&"отложить") {
+        words[0] = "отложи";
+    }
+    if words.len() > 2 && matches!(words.last().copied(), Some("поспать" | "посплю")) && words.first() != Some(&"дай") {
+        words.pop();
+    }
+    ringing_delay(&words.join(" ")).map(RingCommand::Delay)
+}
+
 /// Restricted grammar for an active signal. Never dispatch home or media commands.
 pub fn ringing_delay(text: &str) -> Option<i64> {
     let n=norm(text);
@@ -1919,6 +1964,28 @@ mod tests {
         assert_eq!(ringing_delay("продли таймер на 2 минуты"),Some(120));
         assert_eq!(ringing_delay("ещё пять минут музыки"),None);
         assert_eq!(ringing_delay("перенеси встречу на десять минут"),None);
+    }
+
+    #[test]
+    fn ringing_command_without_name_takes_only_whole_phrases() {
+        use RingCommand::{Delay, Stop};
+        for text in ["Стоп.", "Джарвис, стоп!", "стоп стоп", "хватит", "Выключи будильник, пожалуйста", "отбой", "замолчи"] {
+            assert_eq!(ringing_command(text), Some(Stop), "{text}");
+        }
+        for (text, secs) in [
+            ("ещё 10 минут", 600),
+            ("Алиса, ещё десять минут поспать", 600),
+            ("отложить на пять минут", 300),
+            ("дай ещё 5 минут", 300),
+            ("ещё немного", 600),
+            ("отложи, пожалуйста", 600),
+            ("дай поспать", 600),
+        ] {
+            assert_eq!(ringing_command(text), Some(Delay(secs)), "{text}");
+        }
+        for text in ["стоп машина", "не стоп", "выключи свет", "ещё пять минут музыки", "какая погода", ""] {
+            assert_eq!(ringing_command(text), None, "{text}");
+        }
     }
 
     #[test]
