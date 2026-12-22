@@ -675,6 +675,9 @@ pub struct Settings {
     pub vpn_subscriptions: Vec<VpnSubscription>,
     #[serde(skip_serializing_if = "is_false")]
     pub vpn_auto_switch: bool,
+    /// Переключение аккаунтов ChatGPT и VPN-серверов уже включено один раз: дальше — как выберет хозяин.
+    #[serde(skip_serializing_if = "is_false")]
+    pub auto_switch_set: bool,
 
     #[serde(deserialize_with = "nd")]
     pub profiles: Vec<Profile>,
@@ -853,6 +856,7 @@ impl Default for Settings {
             vpn: BTreeMap::new(),
             vpn_subscriptions: vec![],
             vpn_auto_switch: false,
+            auto_switch_set: false,
             profiles: vec![Profile {
                 id: "p1".into(),
                 name: "Джарвис".into(),
@@ -1332,7 +1336,8 @@ impl Store {
             Err(e) => return Err(e),
         };
         let Some(data) = data else {
-            let s = Settings { vol_scale: 2, ..Default::default() }; // новая установка — сразу в новой шкале громкости
+            let mut s = Settings { vol_scale: 2, ..Default::default() }; // новая установка — сразу в новой шкале громкости
+            default_auto_switch(&mut s);
             let hot = Arc::new(Hot::new(&s));
             let st = Store { inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot };
             st.save(&st.inner.read().unwrap())?;
@@ -1522,8 +1527,18 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 pub const MIC_BOOST_DB: (i64, i64) = (5, 24);
 pub const MIC_GAIN_DB: (i64, i64) = (0, 42);
 
+/// Несколько аккаунтов ChatGPT или VPN-серверов — при отказе текущего берём следующий. Включаем один раз.
+fn default_auto_switch(s: &mut Settings) -> bool {
+    if s.auto_switch_set {
+        return false;
+    }
+    (s.chatgpt_auto_switch, s.vpn_auto_switch, s.auto_switch_set) = (true, true, true);
+    true
+}
+
 fn migrate(s: &mut Settings) -> bool {
     let mut dirty = crate::chatgpt_accounts::ensure(s);
+    dirty |= default_auto_switch(s);
     let boost = s.mic_boost_db.clamp(MIC_BOOST_DB.0, MIC_BOOST_DB.1);
     if boost != s.mic_boost_db {
         s.mic_boost_db = boost;
@@ -1655,6 +1670,25 @@ mod tests {
         assert_eq!(restored.session_key, key);
         assert!(!seed.exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failover_is_enabled_once_and_then_follows_the_owner() {
+        let dir = std::env::temp_dir().join(format!("jarvis-auto-{}", rand_hex(4)));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let both = |st: &Store| st.with(|s| (s.chatgpt_auto_switch, s.vpn_auto_switch));
+        assert_eq!(both(&Store::open(&p).unwrap()), (true, true), "новая установка");
+        fs::write(&p, r#"{"chatgpt_auto_switch":false}"#).unwrap();
+        let st = Store::open(&p).unwrap();
+        assert_eq!(both(&st), (true, true), "один раз включаем и тем, кто ставил раньше");
+        st.update(|s| {
+            (s.chatgpt_auto_switch, s.vpn_auto_switch) = (false, false);
+            Ok::<(), io::Error>(())
+        })
+        .unwrap();
+        assert_eq!(both(&Store::open(&p).unwrap()), (false, false), "выключенное хозяином не включаем снова");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
