@@ -631,6 +631,15 @@ async fn run(f: Flags, store: settings::Store) {
                 .map(std::time::Duration::from_secs_f64)
         }));
     }
+    if hardware::station_model().id == "station1" {
+        let (t, st) = (timers.clone(), store.clone());
+        leds.set_timer_arc_source(Box::new(move || {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
+            let left = timers::arc_left(&t.display_items().0, now)?;
+            let level = st.with(|s| if s.is_night() { 0.1 } else { 0.35 });
+            Some(led::TimerArc { left, level })
+        }));
+    }
     if leds.available() {
         // Кто рисует кольцо, громкость и музыку: сама Алиса или Джарвис.
         let (l, st, m) = (leds.clone(), store.clone(), music.clone());
@@ -642,6 +651,7 @@ async fn run(f: Flags, store: settings::Store) {
                     draws = tokio::task::spawn_blocking(move || alice::ring_owner(wanted)).await.unwrap_or(false);
                 }
                 l.set_firmware(draws, draws && m.alice_playing());
+                l.set_music_on(m.playing() || m.alice_playing());
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
         });

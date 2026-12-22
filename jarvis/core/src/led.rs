@@ -220,6 +220,10 @@ struct St {
     /// Сколько осталось до ближайшего таймера — для отсчёта на кольце.
     countdown_fn: Option<CountdownSource>,
     countdown_at: Option<Instant>,
+    /// Остаток идущего таймера дугой на кольце из отдельных диодов (Станция 1).
+    arc_fn: Option<ArcSource>,
+    /// Что-то играет: кольцо в это время не наше.
+    music_on: bool,
     /// Текущее приглушение по освещённости (1 — как есть).
     dim: f64,
     /// До какого момента штатная Алиса владеет кольцом (в режиме Off не перезаписываем кадр).
@@ -228,6 +232,14 @@ struct St {
 }
 
 type CountdownSource = Box<dyn Fn() -> Option<Duration> + Send + Sync>;
+
+/// Доля оставшегося времени таймера (0..1) и яркость дуги.
+pub struct TimerArc {
+    pub left: f64,
+    pub level: f64,
+}
+
+type ArcSource = Box<dyn Fn() -> Option<TimerArc> + Send + Sync>;
 
 #[derive(Clone, Copy)]
 struct MoodShow {
@@ -1080,6 +1092,28 @@ impl St {
             && (0..3).all(|idx| self.chans.iter().any(|c| c.color_idx == idx))
     }
 
+    /// Нарисовать остаток таймера дугой. `false` — рисовать нечего, кольцо возвращается как было.
+    fn paint_timer_arc(&mut self) -> bool {
+        if self.music_on || self.midi.music_active() || self.groups == 0 || self.chans.is_empty() {
+            return false;
+        }
+        let Some(arc) = self.arc_fn.as_ref().and_then(|f| f()) else { return false };
+        self.begin_idle_overlay();
+        let fill = arc.left.clamp(0.0, 1.0) * self.groups as f64;
+        // голубой — не спутать с громкостью и выключенным микрофоном
+        let (r, g, b) = self.matrix.apply(0.0, 0.7, 1.0);
+        let k = arc.level * self.dim;
+        for c in &mut self.chans {
+            if c.color_idx >= 3 {
+                continue;
+            }
+            let lit = (fill - c.group as f64).clamp(0.0, 1.0);
+            let v = gamma_brightness([r, g, b][c.color_idx] * lit * k, c.max);
+            c.write_segment(v, false);
+        }
+        true
+    }
+
     fn supports_ring(&self) -> bool {
         self.midi.ring.is_some() || self.sysfs_ring()
     }
@@ -1881,6 +1915,10 @@ impl St {
             } else if self.sysfs_ring() && self.lamp.is_some() {
                 let (ring, _) = self.lamp.as_ref().unwrap().frame(now);
                 self.paint_sysfs_ring(&self.calibrate(ring), 1.0);
+            } else if sound.is_none() && self.paint_timer_arc() {
+                if let Some(mini1) = &mut self.mini1 {
+                    mini1.release();
+                }
             } else {
                 if sound.is_none() { self.finish_idle_overlay(); }
                 if let Some(mini1) = &mut self.mini1 {
@@ -2115,6 +2153,8 @@ impl Leds {
                 weather: None,
                 countdown_fn: None,
                 countdown_at: None,
+                arc_fn: None,
+                music_on: false,
                 dim: 1.0,
                 alice_active_until: None,
                 midi: Midi {
@@ -2164,7 +2204,8 @@ impl Leds {
                                 continue;
                             }
                             let auto = st.auto_dim && st.ambient.available();
-                            if auto || (st.clock_fn.is_some() && !st.clock.is_empty()) || (st.countdown_fn.is_some() && st.midi.ring.is_some()) {
+                            if auto || (st.clock_fn.is_some() && !st.clock.is_empty()) || (st.countdown_fn.is_some() && st.midi.ring.is_some())
+                                || (st.arc_fn.is_some() && !st.chans.is_empty()) {
                                 st.frame();
                                 let now = Instant::now();
                                 let wait = if auto { st.ambient.next_frame(now) } else { Duration::from_secs(1) };
@@ -2408,6 +2449,21 @@ impl Leds {
     pub fn set_countdown_source(&self, f: CountdownSource) {
         self.inner.st.lock().unwrap().countdown_fn = Some(f);
         self.inner.wake.notify_one();
+    }
+
+    /// Показывать остаток таймера дугой на кольце.
+    pub fn set_timer_arc_source(&self, f: ArcSource) {
+        self.inner.st.lock().unwrap().arc_fn = Some(f);
+        self.inner.wake.notify_one();
+    }
+
+    /// Пока что-то играет, дугу таймера не рисуем.
+    pub fn set_music_on(&self, on: bool) {
+        let mut st = self.inner.st.lock().unwrap();
+        if st.music_on != on {
+            st.music_on = on;
+            self.inner.wake.notify_one();
+        }
     }
 
     /// Включить ночник, лава-лампу или свечу (None — выключить). false — на этой колонке нет кольца.
@@ -3263,6 +3319,8 @@ mod tests {
                 weather: None,
                 countdown_fn: None,
                 countdown_at: None,
+                arc_fn: None,
+                music_on: false,
                 dim: 1.0,
                 alice_active_until: None,
                 midi: Midi::default(),
@@ -3356,6 +3414,8 @@ mod tests {
                 weather: None,
                 countdown_fn: None,
                 countdown_at: None,
+                arc_fn: None,
+                music_on: false,
                 dim: 1.0,
                 alice_active_until: None,
                     midi: Midi::default(),
@@ -3468,6 +3528,8 @@ mod tests {
                 weather: None,
                 countdown_fn: None,
                 countdown_at: None,
+                arc_fn: None,
+                music_on: false,
                 dim: 1.0,
                 alice_active_until: None,
             midi: Midi::default(),
@@ -3571,6 +3633,8 @@ mod tests {
                     weather: None,
                     countdown_fn: None,
                     countdown_at: None,
+                    arc_fn: None,
+                    music_on: false,
                     dim: 1.0,
                     alice_active_until: None,
                     midi: Midi::default(),
@@ -3669,6 +3733,8 @@ mod tests {
                     weather: None,
                     countdown_fn: None,
                     countdown_at: None,
+                    arc_fn: None,
+                    music_on: false,
                     dim: 1.0,
                     alice_active_until: None,
                     midi: Midi::default(),
@@ -3835,10 +3901,42 @@ mod tests {
             weather: None,
             countdown_fn: None,
             countdown_at: None,
+            arc_fn: None,
+            music_on: false,
             dim: 1.0,
             alice_active_until: None,
             midi: Midi::default(),
         }
+    }
+
+    #[test]
+    fn timer_arc_follows_time_left_and_leaves_the_ring_to_music() {
+        let dir = std::env::temp_dir().join(format!("jarvis-led-arc-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = state_with_clock(vec![]);
+        st.groups = 8;
+        st.chans = (0..8).flat_map(|group| (0..3).map(move |color_idx| (group, color_idx))).map(|(group, color_idx)| {
+            let path = dir.join(format!("{group}-{color_idx}"));
+            std::fs::write(&path, "0").unwrap();
+            Chan { path, color: String::new(), color_idx, max: 255, group, last: -1, trig: String::new() }
+        }).collect();
+        let left = std::sync::Arc::new(std::sync::Mutex::new(Some(0.5)));
+        let source = left.clone();
+        st.arc_fn = Some(Box::new(move || source.lock().unwrap().map(|left| TimerArc { left, level: 0.5 })));
+        let blue = |st: &St| (0..8).map(|g| read_int(&st.chans[g * 3 + 2].path) > 0).collect::<Vec<_>>();
+        st.frame();
+        assert_eq!(blue(&st), [true, true, true, true, false, false, false, false]);
+        st.music_on = true;
+        st.frame();
+        assert_eq!(blue(&st), [false; 8], "под музыку кольцо не наше");
+        st.music_on = false;
+        st.frame();
+        assert_eq!(blue(&st), [true, true, true, true, false, false, false, false]);
+        *left.lock().unwrap() = None;
+        st.frame();
+        assert_eq!(blue(&st), [false; 8]);
+        assert!(st.idle_overlay.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

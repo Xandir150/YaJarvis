@@ -1313,6 +1313,14 @@ fn consume_ru_num(words: &[&str]) -> Option<(i64, usize)> {
     Some((a, 1))
 }
 
+/// Доля оставшегося времени у таймера, который прозвенит первым: для дуги на кольце.
+pub fn arc_left(items: &[Item], now: f64) -> Option<f64> {
+    items.iter()
+        .filter(|i| i.kind == Kind::Timer && i.enabled && i.paused_s.is_none() && i.duration_s > 0 && i.fire_at as f64 > now)
+        .min_by_key(|i| i.fire_at)
+        .map(|i| ((i.fire_at as f64 - now) / i.duration_s as f64).min(1.0))
+}
+
 fn missed_file(schedule: &Path) -> String {
     let stem = schedule.file_stem().and_then(|s| s.to_str()).unwrap_or("timers");
     format!("{stem}-missed.json")
@@ -2076,6 +2084,18 @@ mod tests {
         for text in ["стоп машина", "не стоп", "выключи свет", "ещё пять минут музыки", "какая погода", ""] {
             assert_eq!(ringing_command(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn ring_arc_shows_the_nearest_running_timer() {
+        let item = |kind, fire_at, duration_s| Item { kind, fire_at, duration_s, ..Item::default() };
+        assert_eq!(arc_left(&[], 100.0), None);
+        let items = [item(Kind::Alarm, 110, 100), item(Kind::Timer, 400, 600), item(Kind::Timer, 160, 120)];
+        assert_eq!(arc_left(&items, 100.0), Some(0.5));
+        let paused = Item { paused_s: Some(30), ..item(Kind::Timer, 160, 120) };
+        assert_eq!(arc_left(&[paused, item(Kind::Timer, 90, 60)], 100.0), None);
+        // продлённый таймер не показывает больше полного круга
+        assert_eq!(arc_left(&[item(Kind::Timer, 400, 60)], 100.0), Some(1.0));
     }
 
     #[test]
