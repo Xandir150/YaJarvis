@@ -78,6 +78,7 @@ mod vpn_sub;
 mod vqe_ctl;
 mod wake;
 mod wake_profiles;
+mod watchdog;
 mod training_io;
 mod web;
 mod wifi;
@@ -987,6 +988,7 @@ async fn run(f: Flags, store: settings::Store) {
     app.wifi_setup.spawn_boot_watchdog();
     web::voice_link::spawn(&app);
     maintenance::spawn(&app);
+    watchdog::spawn(&app);
     #[cfg(target_os = "linux")]
     if matches!(hardware::station_model().id, "mini1" | "mini2") && buttons::mic_switch().is_none() {
         let device = app.clone();
