@@ -35,6 +35,21 @@ fn led(l: &mut crate::settings::LedSettings) -> Result<(), std::io::Error> {
     Ok(())
 }
 
+/// Кнопки на главной: только сцены, скрипты и свои сценарии — устройства и замки сюда не кладут.
+fn check_favorites(list: &mut Vec<String>) -> Result<(), std::io::Error> {
+    let mut seen = std::collections::HashSet::new();
+    list.retain(|id| seen.insert(id.clone()));
+    let valid = |id: &String| {
+        ["scene.", "script.", "home:"].iter().any(|prefix| id.strip_prefix(prefix).is_some_and(|rest| {
+            !rest.is_empty() && rest.len() <= 80 && rest.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        }))
+    };
+    if list.len() > 12 || !list.iter().all(valid) {
+        return Err(invalid("На главную — не больше 12 сцен, скриптов и своих сценариев"));
+    }
+    Ok(())
+}
+
 fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     let input = v
         .as_object()
@@ -69,6 +84,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "lan_only",
         "home_via",
         "home_use",
+        "home_favorites",
         "speaker_room",
         "local_domain",
         "dev_mode",
@@ -271,6 +287,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     next.gemini_voice_likes = likes;
     next.city = next.city.trim().into();
     next.speaker_room = next.speaker_room.trim().into();
+    check_favorites(&mut next.home_favorites)?;
     next.local_domain = crate::mdns::sanitize_label(&next.local_domain).map_err(invalid)?;
     for time in [&next.night.from, &next.night.to] {
         if !time.is_empty() && crate::settings::hhmm(time).is_none() {
@@ -608,6 +625,22 @@ mod tests {
                 "/api/state не отдаёт настройку {key}"
             );
         }
+    }
+
+    #[test]
+    fn home_favorites_are_scenes_scripts_or_own_scenarios() {
+        let mut s = Settings::default();
+        let list = json!(["scene.evening", "script.good_night", "home:s1", "scene.evening"]);
+        patch_settings(&mut s, &json!({ "home_favorites": list })).unwrap();
+        assert_eq!(s.home_favorites, ["scene.evening", "script.good_night", "home:s1"]);
+        for bad in ["lock.door", "cover.gate", "switch.relay", "scene.", "home:", "scene.a b", "scene.x/../y"] {
+            assert!(patch_settings(&mut s, &json!({ "home_favorites": [bad] })).is_err(), "{bad}");
+        }
+        let many: Vec<String> = (0..13).map(|i| format!("scene.s{i}")).collect();
+        assert!(patch_settings(&mut s, &json!({ "home_favorites": many })).is_err());
+        assert_eq!(s.home_favorites.len(), 3, "отклонённый список ничего не меняет");
+        patch_settings(&mut s, &json!({ "home_favorites": [] })).unwrap();
+        assert!(s.home_favorites.is_empty());
     }
 
     #[test]

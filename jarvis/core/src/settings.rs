@@ -716,6 +716,8 @@ pub struct Settings {
     /// Gemini 4 Live уже добавлена в профили (одна миграция: если потом сняли галочку — не трогаем).
     pub gemini4_added: bool,
     pub speaker_room: String,
+    /// Кнопки любимых сцен на главной панели: `scene.x`, `script.x` или `home:<id>` своего сценария.
+    pub home_favorites: Vec<String>,
     pub volume: i64,
     #[serde(default = "default_music_volume")]
     pub music_volume: i64,
@@ -888,6 +890,7 @@ impl Default for Settings {
             place_moved: false,
             gemini4_added: false,
             speaker_room: String::new(),
+            home_favorites: vec![],
             volume: 40,
             music_volume: DEFAULT_MUSIC_VOLUME,
             alice_duck: true,

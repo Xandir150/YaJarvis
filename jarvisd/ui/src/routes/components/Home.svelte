@@ -1,11 +1,13 @@
 <script>
   import { onMount } from "svelte";
+  import Fold from "#components/Fold.svelte";
   import { api, icon, TELEGRAM_URL } from "#helpers/core.js";
   import { PL, plCatalog, plHasUpdate } from "#state/plugins.js";
   import { getPanel } from "#state/panelContext.js";
   import { household } from "#state/house.js";
   import { S } from "#state/panelState.js";
   import HomeChat from "./HomeChat/HomeChat.svelte";
+  import HomeFavorites from "./HomeFavorites.svelte";
   import HomeLogs from "./HomeLogs/HomeLogs.svelte";
   import HomeMetrics from "./HomeMetrics/HomeMetrics.svelte";
   import { readOverview } from "./HomeOverview/overview.js";
@@ -72,6 +74,7 @@
   let metrics = $state();
   let logs = $state();
   let schedule = $state();
+  let favorites = $state();
 
   onMount(() => onPoll(() => {
     overview = readOverview(S);
@@ -79,6 +82,7 @@
     metrics?.refresh();
     logs?.refresh();
     schedule?.refresh();
+    favorites?.refresh();
   }));
 </script>
 
@@ -94,13 +98,18 @@
   </a>
 </header>
 <div class="dashboard">
-  <HomeMetrics bind:this={metrics} />
+  <HomeFavorites bind:this={favorites} />
   <section class="tg" id="home-chat" aria-label="Переписка с ассистентом">
     <HomeChat {poll} {overview} bind:this={chat} />
   </section>
   <div class="music-panel"><HomePlayer /></div>
   <HomeSchedule bind:this={schedule} />
-  <HomeLogs bind:this={logs} />
+  <div class="home-graphs">
+    <Fold kind="group" key="home-graphs" title="Графики" lazy><HomeMetrics bind:this={metrics} /></Fold>
+  </div>
+  <div class="home-logfold">
+    <Fold kind="group" key="home-logs" title="Логи" lazy><HomeLogs bind:this={logs} /></Fold>
+  </div>
 </div>
 {#if showUpdates}
   <aside class="notice update-notice" id="update-notice">
