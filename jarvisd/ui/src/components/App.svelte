@@ -1,7 +1,7 @@
 <script>
   import { onMount } from "svelte";
   import { afterNavigate, beforeNavigate, goto } from "$app/navigation";
-  import { page } from "$app/state";
+  import { page, updated } from "$app/state";
   import SelectMenu from "#components/SelectMenu.svelte";
   import Shell from "#components/Shell/Shell.svelte";
   import { api, dirty, setDirty, toast } from "#helpers/core.js";
@@ -27,6 +27,7 @@
   let fastPoll;
   let misses = 0;
   let offline = $state(false);
+  let checkedBuild = Date.now();
 
   setPanel({ poll, onPoll });
 
@@ -111,6 +112,18 @@
     clearTimeout(fastPoll);
   }
 
+  // Колонку обновили, а вкладка открыта со старой панелью (номер версии мог не измениться): перечитываем
+  // страницу. Несохранённые правки не теряем: ждём, пока их сохранят или бросят.
+  function reloadOutdated() {
+    if (!updated.current || dirty) return;
+    const key = "yajarvis.reloaded";
+    try {
+      if (Date.now() - Number(sessionStorage.getItem(key)) < 60_000) return;
+      sessionStorage.setItem(key, String(Date.now()));
+    } catch { /* без хранилища просто перезагружаем */ }
+    location.reload();
+  }
+
   function onPoll(refresh) {
     pageRefresh = refresh;
     return () => {
@@ -129,6 +142,12 @@
       if (error.offline && !signal.aborted && ++misses >= 2) offline = true;
       return;
     }
+    // После перезапуска колонки проверяем сборку сразу, без обрыва — раз в минуту.
+    if (misses || offline || Date.now() - checkedBuild > 60_000) {
+      checkedBuild = Date.now();
+      void updated.check();
+    }
+    reloadOutdated();
     misses = 0;
     offline = false;
     orb = readOrb();
