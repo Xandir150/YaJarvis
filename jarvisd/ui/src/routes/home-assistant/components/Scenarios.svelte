@@ -536,7 +536,11 @@
 {:else if (autosLoaded || filter === "manual") && visibleAutomations.length === 0 && visibleManual.length === 0}
   <div class="empty">
     <b>{counts.all === 0 ? "Сценариев пока нет" : "Ничего не нашлось"}</b>
-    <p>{counts.all === 0 ? "Нажмите «+ Создать сценарий «Если → То»», чтобы настроить первое правило." : "Попробуйте сбросить поиск или выбрать другой фильтр."}</p>
+    {#if counts.all !== 0}
+      <p>Попробуйте сбросить поиск или выбрать другой фильтр.</p>
+    {:else if editable}
+      <p>Нажмите «+ Создать сценарий «Если → То»», чтобы настроить первое правило.</p>
+    {/if}
   </div>
 {:else}
   {#if visibleAutomations.length > 0}
