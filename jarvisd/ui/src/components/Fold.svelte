@@ -1,6 +1,7 @@
 <script>
-  /** Свёрнутый блок. key — запоминать в браузере, открыт ли; force — раскрыть на время (например, при поиске). */
-  let { title, count = "", note = "", icon = "", key = "", open = false, force = false, kind = "card", id = undefined, onchange, children } = $props();
+  /** Свёрнутый блок. key — запоминать в браузере, открыт ли; force — раскрыть на время (например, при поиске);
+      lazy — не создавать содержимое, пока блок закрыт (графики и логи не грузятся зря). */
+  let { title, count = "", note = "", icon = "", key = "", open = false, force = false, kind = "card", id = undefined, onchange, lazy = false, children } = $props();
 
   const storageKey = key && "yajarvis.fold." + key;
   function stored() {
@@ -32,7 +33,7 @@
     {#if note}<span class="fold-note">{note}</span>{/if}
     <svg class="fold-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
   </summary>
-  <div class={["fold-body", kind === "sec" && "sec-b"]}>{@render children?.()}</div>
+  <div class={["fold-body", kind === "sec" && "sec-b"]}>{#if !lazy || force || opened}{@render children?.()}{/if}</div>
 </details>
 
 <style>

@@ -49,8 +49,15 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
 .setup-gaps a {min-height:38px;border-radius:10px;background:var(--acc-soft);color:var(--acc-ink);padding:0 12px;font-size:14px}
 .dashboard {
   display:grid;gap:var(--space);grid-template-columns:minmax(0,1.52fr) minmax(352px,1fr);
-  grid-template-areas:"metrics metrics" "chat player" "chat agenda" "logs logs";
+  grid-template-areas:"chat player" "chat agenda" "metrics metrics" "logs logs";
 }
+/* Главная: сверху кнопки любимых сцен, графики и логи свёрнуты. */
+.dashboard:has(> .home-fav) {grid-template-areas:"fav fav" "chat player" "chat agenda" "metrics metrics" "logs logs"}
+.dashboard .home-graphs {grid-area:metrics}
+.dashboard .home-logfold {grid-area:logs;min-width:0}
+.dashboard .home-logfold .home-logs {height:240px;padding-top:10px}
+.dashboard .home-logfold .home-logs h2 {display:none}
+.dashboard .home-logfold .home-logs .card-head {justify-content:flex-end}
 .dashboard > *,.dashboard .np {min-width:0;margin:0}
 .dashboard :is(.card,.tg,.kpi),.view[data-route=speaker] .vol-card {
   background:#1b1b22;border:1px solid #ffffff12;box-shadow:0 1px 3px #0001;border-radius:16px
@@ -107,7 +114,8 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   .app .side {padding-top:calc(20px + env(safe-area-inset-top))}
   .app .side .nav a {min-height:44px}
   .app .ph-row {gap:8px;margin-bottom:14px}
-  .dashboard {grid-template-columns:minmax(0,1fr);grid-template-areas:"player" "agenda" "chat" "logs" "metrics";gap:12px}
+  .dashboard {grid-template-columns:minmax(0,1fr);grid-template-areas:"player" "agenda" "chat" "metrics" "logs";gap:12px}
+  .dashboard:has(> .home-fav) {grid-template-areas:"fav" "player" "agenda" "chat" "metrics" "logs"}
   .dashboard .tg {min-height:0;height:clamp(290px,calc(100dvh - 465px),540px)}
   .dashboard .tg-h {height:56px;padding:0 12px}
   .dashboard .tg-body {padding:12px}
@@ -210,7 +218,10 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   .notice b {color:var(--fg2);font-weight:550}
   .dashboard {
     grid-area:dashboard;min-height:0;height:100%;align-self:stretch;
+    grid-template-rows:auto minmax(200px,1fr) auto auto;
   }
+  .dashboard:has(> .home-fav) {grid-template-rows:auto auto minmax(200px,1fr) auto auto}
+  .app .view[data-route=home] {overflow-y:auto}
   .dashboard > *,.dashboard .np {min-height:0}
   .dashboard .tg {min-height:0;align-self:stretch}
   .dashboard .kpi {min-height:0;justify-content:flex-start;align-content:start;padding-block:clamp(6px,1dvh,16px);gap:clamp(2px,.55dvh,8px)}
