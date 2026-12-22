@@ -195,7 +195,7 @@ fn push_secret(out: &mut BTreeSet<String>, value: &str) {
     }
 }
 
-fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
+pub(crate) fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
     let mut set = BTreeSet::new();
     push_secret(&mut set, &s.openai_key);
     push_secret(&mut set, &s.gemini_key);
@@ -985,7 +985,7 @@ pub(crate) fn scrub_personal(text: &str, private_words: &[String]) -> String {
     out
 }
 
-fn private_words(s: &crate::settings::Settings) -> Vec<String> {
+pub(crate) fn private_words(s: &crate::settings::Settings) -> Vec<String> {
     let mut words = vec![s.city.clone(), s.speaker_room.clone()];
     for p in &s.profiles {
         words.push(p.city.clone());
@@ -1253,6 +1253,7 @@ pub async fn report(State(app): State<App>) -> Response {
         ("network".to_string(), network_section(&app, &s)),
         ("plugins_detail".to_string(), plugins_section(&app)),
         ("maintenance".to_string(), crate::maintenance::report_section(&app.data_dir)),
+        ("saved_journal (переживает перезагрузку)".to_string(), crate::logkeep::tail(&app.data_dir, 200)),
         ("runtime".to_string(), runtime_section(&app, &s)),
         ("settings_all".to_string(), settings_section(&s)),
     ];

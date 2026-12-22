@@ -25,7 +25,7 @@ EOF
 cat > "$TMP/bin/ssh" <<EOF
 #!/bin/sh
 for a; do cmd=\$a; done
-cmd=\$(printf '%s' "\$cmd" | sed -e 's|/data/opt/jarvisd|$D|g' -e 's|/data/local/tmp|$ST/tmp|g')
+cmd=\$(printf '%s' "\$cmd" | sed -e 's|/data/opt/jarvisd|$D|g' -e 's|/data/local/tmp|$ST/tmp|g' -e 's|/system/bin/busybox-smp|$TMP/bin/bb|g')
 JARVIS_DIR="$D" JARVIS_RUN="$R" BB="$TMP/bin/bb" JARVIS_WAIT=4 JARVIS_STABLE=2 sh -c "\$cmd"
 EOF
 # curl: /healthz отвечает, если «ядро» запущено и панель в нём не «зависла»
@@ -190,6 +190,19 @@ check "наружу по-прежнему ничего" test ! -e "$ST/gh.log"
 printf '%s forced=0\n' "$(g rev-parse HEAD)" > "$REPO/build/release/plugin-vpn.BUILD_COMMIT"
 check "выкладка с --upload" upload
 check "выложен каталог и суммы" sh -c "grep -q 'index.json.*SHA256SUMS' '$ST/gh.log'"
+
+echo "журнал одной командой"
+pull() { rm -f "$ST/log.txt"; run sh "$REPO/scripts/station1/pull-logs.sh" "$ST/log.txt"; }
+core old
+if pull; then bad "старое ядро не запускаем: должен быть отказ"; else ok "старое ядро не запускаем"; fi
+check "файла нет" test ! -e "$ST/log.txt"
+printf '#!/bin/sh\necho "журнал: $*"\n' > "$D/jarvisd"; chmod +x "$D/jarvisd"
+if pull; then bad "без команды logs-export: отказ"; else ok "без команды logs-export: отказ"; fi
+printf '#!/bin/sh\necho "журнал: $*"\n# jarvis-logs-export-v1\n' > "$D/jarvisd"
+check "журнал получен" pull
+check "вызвана нужная команда" grep -q "журнал: logs-export -data $D" "$ST/log.txt"
+check "файл только для владельца" sh -c "ls -l '$ST/log.txt' | grep -q '^-rw-------'"
+check "временного файла нет" test ! -e "$ST/log.txt.part"
 
 echo "итого: прошло $PASSED, ошибок $FAILED"
 [ "$FAILED" = 0 ]
