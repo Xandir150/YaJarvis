@@ -12,7 +12,8 @@ TAG="${PLUGIN_TAG:-station1-android-plugins}"
 case "$TAG" in v[0-9]*) echo "тег $TAG запустит release.yml на форке, выберите другое имя"; exit 1;; esac
 . scripts/station1/env-android.sh
 ROOT=$(pwd)
-export VERSION="${VERSION:-0.10.39-android}" STATION_ARCHES=android-arm64 STATION_CORE_ONLY=0
+VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' jarvis/Cargo.toml | head -n1)-android}"
+export VERSION STATION_ARCHES=android-arm64 STATION_CORE_ONLY=0
 export JARVIS_PLUGIN_ASSETS="https://github.com/$FORK_REPO/releases/download/$TAG"
 # RUSTFLAGS из окружения заменяет rustflags из jarvis/.cargo/config.toml, поэтому флаг упаковки релокаций повторён здесь.
 export RUSTFLAGS="-C link-arg=-Wl,--pack-dyn-relocs=android --remap-path-prefix=$HOME=/home --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME/.rustup=/rustup --remap-path-prefix=$ROOT=/src"
