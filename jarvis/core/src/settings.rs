@@ -137,7 +137,8 @@ pub struct LedSettings {
     /// Глазки на дисплее Миди, пока Джарвис слушает, думает и говорит.
     #[serde(default = "default_true")]
     pub eyes: bool,
-    /// Какие глаза: "small" — маленький человечек с ручками, "big" — большие глаза в крайних цифрах.
+    /// Какие глаза: "small" — маленький человечек с ручками, "big" — большие глаза в крайних цифрах,
+    /// "wave" — волна из тирешек вместо глаз, как в 0.10.39.
     #[serde(default = "default_eye_style")]
     pub eye_style: String,
     /// Джарвис может показывать настроение подсветкой (злой, добрый, похуист…).
@@ -146,6 +147,10 @@ pub struct LedSettings {
     /// Яркость часов и кольца по освещённости комнаты (датчик света Миди).
     #[serde(default = "default_true")]
     pub auto_brightness: bool,
+    /// Пока работает Алиса, кольцо под её музыку, громкость и смену трека рисует она сама,
+    /// а Джарвис показывает свой разговор и сигналы, на Миди ещё часы и эквалайзер. Иначе оба рисуют поверх друг друга.
+    #[serde(default = "default_true")]
+    pub alice_animations: bool,
 }
 
 impl LedSettings {
@@ -176,8 +181,11 @@ pub fn default_led() -> LedSettings {
         eye_style: default_eye_style(),
         moods: true,
         auto_brightness: true,
+        alice_animations: true,
     }
 }
+
+pub const EYE_STYLES: [&str; 3] = ["small", "big", "wave"];
 
 pub fn default_eye_style() -> String {
     "small".into()
@@ -774,6 +782,8 @@ pub struct Settings {
     pub alarm_stream_url: String,
     pub offline_home_commands: bool,
     pub bio_enabled: bool,
+    /// Порог узнавания голоса по ассистентам, проценты. Нет записи — 81,5.
+    pub bio_thresholds: std::collections::BTreeMap<String, f64>,
     pub counteractivation_enabled: bool,
     /// Голоса из каталога Gemini 4, отмеченные сердечком: показываются в выборе голоса профиля.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -916,6 +926,7 @@ impl Default for Settings {
             alarm_stream_url: String::new(),
             offline_home_commands: false,
             bio_enabled: false,
+            bio_thresholds: Default::default(),
             counteractivation_enabled: false,
             gemini_voice_likes: Vec::new(),
             led: default_led(),
@@ -1081,6 +1092,11 @@ impl Settings {
             l.music_brightness = l.music_brightness.min(self.night.bright);
         }
         l
+    }
+
+    /// Кольцо, громкость и смену трека показывает Алиса, когда она запущена.
+    pub fn alice_draws(&self) -> bool {
+        self.led.alice_animations && !self.standalone_no_alice
     }
 
     /// Подсветка активного ассистента с общим выключателем.

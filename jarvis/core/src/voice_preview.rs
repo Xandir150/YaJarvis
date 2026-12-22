@@ -489,6 +489,7 @@ impl Engine {
                 Some(self.gemini_pool.clone()),
                 Some(self.proxy.clone()),
                 24.0,
+                None,
             );
         }
         match profile.engine.as_str() {
@@ -496,6 +497,7 @@ impl Engine {
                 &self.rt,
                 chatgpt::Open {
                     dot_id: String::new(),
+                    speaker: None,
                     host: self.host.clone(),
                     voice: profile.voice,
                     thread: serde_json::Value::Null,
@@ -515,6 +517,7 @@ impl Engine {
                 profile,
                 instructions.into(),
                 crate::cloud_voice::VoiceOptions {
+                    speaker: None,
                     gemini_pool: Some(self.gemini_pool.clone()),
                     store: if allow_failover { Some(self.store.clone()) } else { None },
                     proxy: Some(self.proxy.clone()),

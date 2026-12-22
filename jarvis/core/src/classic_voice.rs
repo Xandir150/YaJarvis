@@ -15,6 +15,7 @@ pub struct Classic {
 }
 struct Context {
     host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,
+    speaker:Option<crate::bio::Speaker>,
     history:Mutex<Vec<crate::llm::Turn>>,
     gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,
     proxy:Option<Arc<crate::vpn::Proxy>>,
@@ -23,15 +24,15 @@ struct Context {
 }
 impl Classic {
     pub fn open(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String)->Arc<Self>{
-        Self::open_with(rt,host,tools,journal,settings,profile,instructions,phrase,None,None,24.0)
+        Self::open_with(rt,host,tools,journal,settings,profile,instructions,phrase,None,None,24.0,None)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn open_with(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32)->Arc<Self>{
+    pub fn open_with(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,speaker:Option<crate::bio::Speaker>)->Arc<Self>{
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
         let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),stop:tokio::sync::Notify::new(),last_failure:Mutex::new(None),external_speech:Arc::new(AtomicBool::new(false))});
         let single_reply = profile.single_reply;
-        let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,history:Mutex::new(Vec::new()),gemini_pool,proxy,emotions:tokio::sync::OnceCell::new()});
+        let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(Vec::new()),gemini_pool,proxy,emotions:tokio::sync::OnceCell::new()});
         rt.spawn(async move {
             let mut vad=Capture::new(silence_s,initial_background,boost_db);let mut tasks=tokio::task::JoinSet::new();
             loop {tokio::select! {
@@ -212,7 +213,7 @@ impl Classic {
                     };
                     crate::lat::mark("LLM: старт");
                     if context.profile.effective_tts_engine()==crate::station_tts::ID{crate::station_tts::prewarm(1);}
-                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}\n{}\n{extra}{emotion_rule}",context.instructions,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
+                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}{}\n{}\n{extra}{emotion_rule}",context.instructions,crate::bio::speaker_note(context.speaker.clone()).await,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
                         Ok(r) => r,
                         Err(e) => { self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e); return Err(e); }
                     };
@@ -301,7 +302,7 @@ impl Classic {
                     };
                     crate::lat::mark("LLM: старт");
                     if context.profile.effective_tts_engine()==crate::station_tts::ID{crate::station_tts::prewarm(1);}
-                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}\n{}\n{extra}{emotion_rule}",context.instructions,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
+                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}{}\n{}\n{extra}{emotion_rule}",context.instructions,crate::bio::speaker_note(context.speaker.clone()).await,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
                         Ok(r) => r,
                         Err(e) => { self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e); return Err(e); }
                     };
@@ -667,7 +668,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         let profile=Profile{mode:"classic".into(),engine:"classic".into(),stt_engine:"my-stt".into(),stt_model:"whisper-x".into(),llm_engine:"my-llm".into(),llm_model:"custom-m".into(),tts_engine:"my-tts".into(),tts_voice:"v1".into(),..Default::default()};
         let sess=Classic::open(&tokio::runtime::Handle::current(),host.clone(),tools.clone(),journal.clone(),Settings::default(),profile.clone(),"inst".into(),"Джарвис".into());
         let rx=sess.take_audio().unwrap();
-        let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None,emotions:tokio::sync::OnceCell::new()};
+        let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None,emotions:tokio::sync::OnceCell::new()};
         sess.turn(&ctx,vec![0;3200],0).await.unwrap();
         let pcm1=rx.recv_timeout(Duration::from_secs(2)).unwrap();assert_eq!(pcm1.len(),3);
         sess.turn(&ctx,vec![0;3200],0).await.unwrap();
@@ -696,7 +697,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         let mut profile=Profile{mode:"classic".into(),engine:"classic".into(),stt_engine:"my-stt".into(),llm_engine:"my-llm".into(),llm_model:"m".into(),tts_engine:"my-tts".into(),tts_voice:"v1".into(),..Default::default()};
         let sess=Classic::open(&tokio::runtime::Handle::current(),host.clone(),tools.clone(),journal.clone(),Settings::default(),profile.clone(),"inst".into(),"Джарвис".into());
         let rx=sess.take_audio().unwrap();
-        let ctx=Context{host:host.clone(),tools:tools.clone(),settings:Settings::default(),profile:profile.clone(),instructions:"inst".into(),phrase:"Джарвис".into(),history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None,emotions:tokio::sync::OnceCell::new()};
+        let ctx=Context{host:host.clone(),tools:tools.clone(),settings:Settings::default(),profile:profile.clone(),instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None,emotions:tokio::sync::OnceCell::new()};
         sess.turn(&ctx,vec![0;3200],0).await.unwrap();
         // эмоция дошла до плагина (другой звук), тег не попал ни в журнал, ни в историю
         let pcm=rx.recv_timeout(Duration::from_secs(2)).unwrap();assert_eq!(pcm.len(),4);
@@ -704,12 +705,12 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert_eq!(ctx.history.lock().unwrap().last().unwrap().content,"Привет!");
         // переключатель выключен: правило не добавляется (LLM-плагин упал бы на assert), тег не разбирается
         profile.adaptive_emotions=Some(false);
-        let ctx_off=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None,emotions:tokio::sync::OnceCell::new()};
+        let ctx_off=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None,emotions:tokio::sync::OnceCell::new()};
         assert!(sess.emotion_rule(&ctx_off).await.is_empty());
         assert_eq!(sess.split_emotion(&ctx_off,"[эмоция: cheerful] Привет!".into()).await,(None,"[эмоция: cheerful] Привет!".to_string()));
         // голос без эмоций: правила нет
         let mut p2=ctx_off.profile.clone();p2.adaptive_emotions=None;p2.tts_voice="v2".into();
-        let ctx_v2=Context{host:host.clone(),tools:ctx_off.tools.clone(),settings:Settings::default(),profile:p2,instructions:"inst".into(),phrase:"Джарвис".into(),history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None,emotions:tokio::sync::OnceCell::new()};
+        let ctx_v2=Context{host:host.clone(),tools:ctx_off.tools.clone(),settings:Settings::default(),profile:p2,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None,emotions:tokio::sync::OnceCell::new()};
         assert!(sess.emotion_rule(&ctx_v2).await.is_empty());
         sess.close();host.stop_all().await;std::fs::remove_dir_all(dir).unwrap();
     }
@@ -841,7 +842,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
             "Джарвис".into(),
         );
         let rx = sess.take_audio().unwrap();
-        let ctx = Context {
+        let ctx = Context { speaker: None,
             host: host.clone(),
             tools,
             settings: Settings::default(),
