@@ -267,12 +267,25 @@ pub async fn delete_automation(State(app): State<App>, Path(id): Path<String>) -
         Err(e) => bad(e),
     }
 }
+/// Найти комнаты пылесоса и сразу сохранить их (плагин уже объединил найденное с сохранённым).
 pub async fn rooms(State(app): State<App>) -> Response {
-    let config = app.store.with(|s| s.home_assistant.clone());
-    match call(&app, "rooms", config, Value::Null).await {
-        Ok(rooms) => reply(StatusCode::OK, json!({"rooms":rooms})),
-        Err(e) => bad(e),
+    let before = app.store.with(|s| s.home_assistant.clone());
+    let rooms = match call(&app, "rooms", before.clone(), Value::Null).await {
+        Ok(rooms) => rooms,
+        Err(e) => return bad(e),
+    };
+    if rooms.as_array().is_some_and(|list| !list.is_empty() && list.len() <= 100)
+        && let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+            if s.home_assistant != before {
+                return Err(std::io::Error::other("Настройки подключения изменились; повторите поиск комнат"));
+            }
+            s.home_assistant["rooms"] = rooms.clone();
+            Ok(())
+        })
+    {
+        return bad(e.to_string());
     }
+    reply(StatusCode::OK, json!({"rooms":rooms}))
 }
 fn view(config: &Value, bridge_token: &str) -> Value {
     json!({

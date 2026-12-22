@@ -284,7 +284,8 @@
       }
       await reload();
       rooms = copyRooms(data.rooms);
-      toast(`Найдено комнат: ${data.rooms.length}. Нажмите «Сохранить настройки уборки».`);
+      await refresh();
+      toast(`Комнат сохранено: ${data.rooms.length}`);
     });
   }
 

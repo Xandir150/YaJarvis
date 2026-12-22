@@ -2069,3 +2069,28 @@ async fn quick_phrases_run_scenes_curtains_and_vacuum_without_a_model() {
         assert_eq!(last().0, service, "{text}");
     }
 }
+
+#[test]
+fn rediscovery_keeps_manual_rooms_and_own_names() {
+    let auto = |name: &str, original: &str, ids: &str| Room {
+        name: name.into(),
+        vacuum: "vacuum.robot".into(),
+        entity: "text.sweep".into(),
+        room_ids: ids.into(),
+        info_entity: "sensor.room_information".into(),
+        info_room: original.into(),
+        ..Room::default()
+    };
+    let manual = Room { name: "Коридор".into(), vacuum: "vacuum.robot".into(), entity: "script.hall".into(), ..Room::default() };
+    let mut renamed = auto("Гостиная-кухня", "Kitchen", "1");
+    renamed.aliases = vec!["кухня".into()];
+    let gone = auto("Кладовка", "Storage", "9");
+    let stored = vec![renamed, manual.clone(), gone];
+    let found = vec![auto("Кухня", "Kitchen", "5"), auto("Коридор", "Hall", "2"), auto("Спальня", "Bedroom", "3")];
+    let merged = rooms::merge_rooms(&stored, found);
+    let names: Vec<&str> = merged.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["Гостиная-кухня", "Спальня", "Коридор"]);
+    assert_eq!((merged[0].room_ids.as_str(), merged[0].aliases.as_slice()), ("5", ["кухня".to_string()].as_slice()));
+    assert_eq!(merged[2], manual);
+    assert!(rooms::merge_rooms(&stored, vec![]).is_empty(), "пустой поиск ничего не сохраняет");
+}

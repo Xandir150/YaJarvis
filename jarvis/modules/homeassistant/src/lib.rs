@@ -724,7 +724,10 @@ impl HomeAssistant {
                 let cmd = build_panel_control_cmd(args)?;
                 Ok(c.try_control(cmd).await?.into())
             }
-            "rooms" => serde_json::to_value(c.discover_rooms().await?).map_err(|e| e.to_string()),
+            "rooms" => {
+                let found = c.discover_rooms().await?;
+                serde_json::to_value(rooms::merge_rooms(&c.cfg.rooms, found)).map_err(|e| e.to_string())
+            }
             "intent" => Ok(c.intent(text).into()),
             "command" => Ok(c.vacuum_command(text).await.into()),
             "fast" => {

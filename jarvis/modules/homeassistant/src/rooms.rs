@@ -146,6 +146,39 @@ impl Client {
         }
     }
 }
+/// Найденное на карте объединяется с сохранённым: ручные комнаты, свои названия, псевдонимы и
+/// параметры не теряются. Комнаты, которых на карте пылесоса больше нет, убираются.
+pub(crate) fn merge_rooms(stored: &[Room], found: Vec<Room>) -> Vec<Room> {
+    if found.is_empty() {
+        return found;
+    }
+    let same = |a: &str, b: &str| a.trim().to_lowercase().replace('ё', "е") == b.trim().to_lowercase().replace('ё', "е");
+    let manual = |r: &&Room| r.info_entity.is_empty();
+    let mut out: Vec<Room> = found
+        .iter()
+        .filter(|f| !stored.iter().filter(manual).any(|m| same(&m.name, &f.name) && (m.vacuum.is_empty() || m.vacuum == f.vacuum)))
+        .map(|f| {
+            let mut room = f.clone();
+            if let Some(old) = stored.iter().find(|old| !old.info_entity.is_empty() && old.vacuum == f.vacuum
+                && if old.info_room.is_empty() { same(&old.name, &f.name) } else { old.info_room == f.info_room })
+            {
+                if !old.name.is_empty() {
+                    room.name = old.name.clone();
+                }
+                for alias in &old.aliases {
+                    if !room.aliases.iter().any(|a| same(a, alias)) {
+                        room.aliases.push(alias.clone());
+                    }
+                }
+                room.service_data = old.service_data.clone();
+            }
+            room
+        })
+        .collect();
+    // Ручные и комнаты других пылесосов остаются как были.
+    out.extend(stored.iter().filter(|r| r.info_entity.is_empty() || !found.iter().any(|f| f.vacuum == r.vacuum)).cloned());
+    out
+}
 pub(crate) fn discover(entities: &[Entity], devices: &BTreeMap<String, String>) -> Vec<Room> {
     let mut bindings = vec![];
     for v in entities.iter().filter(|e| e.domain() == "vacuum") {
