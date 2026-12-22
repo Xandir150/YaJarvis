@@ -36,6 +36,7 @@
 </script>
 
 <script>
+  import Fold from "#components/Fold.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
   import SettingRange from "#components/SettingRange.svelte";
   import { onMount } from "svelte";
@@ -144,9 +145,18 @@
 </script>
 
 <div class={styles.lighting}>
-  <section class="sec">
-    <div class="sec-h"><h2>Часы</h2></div>
-    <div class="sec-b">
+  {#if available && supportsMusic}
+    <section class="sec">
+      <div class="sec-b">
+        <div class="f">
+          <label for="led-lamp">Ночник</label>
+          <SettingSelect id="led-lamp" label="Ночник и лампы" value={lamp || ""} options={[["", "Выключен"], ...lamps]}
+            disabled={!!saving} onchange={(id) => setLamp(id || null)} />
+        </div>
+      </div>
+    </section>
+  {/if}
+  <Fold kind="sec" key="light-clock" title="Часы">
       {@render clockFields(!autoBrightness || lightSensor === false)}
       {#if lightSensor}
         <div class="f">
@@ -156,8 +166,7 @@
           <small>{#if autoBrightness}{ambient ? `${ambient.lux.toLocaleString("ru-RU", {maximumFractionDigits: 1})} лк · ${ambient.percent < 1 ? "минимальная яркость" : "яркость " + ambient.percent + "%"}` : "Нет показаний датчика"}{". "}{/if}Часы и подсветка подстраиваются под освещение.</small>
         </div>
       {/if}
-    </div>
-  </section>
+  </Fold>
   {#if !available && S.speaker.model_id === "mini3pro"}
     <p class="note">Прошивка не предоставила доступ к подсветке. Для проверки откройте «Логи» и скачайте отчёт об оборудовании.</p>
   {/if}
@@ -166,9 +175,7 @@
   {/if}
   {#if available}
     {#if withAlice}
-      <section class="sec">
-        <div class="sec-h"><h2>Алиса</h2></div>
-        <div class="sec-b">
+      <Fold kind="sec" key="light-alice" title="Алиса">
           <div class="f">
             <label for="led-alice-animations">Стандартные анимации</label>
             <SettingSelect id="led-alice-animations" label="Стандартные анимации" value={aliceAnimations} disabled={!!saving}
@@ -178,12 +185,9 @@
               {:else}Джарвис рисует всё сам. Пока играет музыка Алисы, его подсветка может накладываться на её анимацию.{/if}
             </small>
           </div>
-        </div>
-      </section>
+      </Fold>
     {/if}
-    <section class="sec">
-      <div class="sec-h"><h2>Кольцо</h2></div>
-      <div class="sec-b">
+    <Fold kind="sec" key="light-ring" title="Кольцо">
         <div class="f">
           <label for="led-enabled">Подсветка во время разговора</label>
           <SettingSelect id="led-enabled" label="Подсветка во время разговора" value={enabled} disabled={!!saving}
@@ -210,13 +214,10 @@
               onchange={(next) => toggle(next, "moods", (v) => moodsOn = v)} />
           </div>
         {/if}
-      </div>
-    </section>
+    </Fold>
 
     {#if supportsMusic}
-      <section class="sec">
-        <div class="sec-h"><h2>Музыка</h2></div>
-        <div class="sec-b">
+      <Fold kind="sec" key="light-music" title="Музыка">
           <div class="f">
             <label for="led-music">Кольцо в такт музыке</label>
             <SettingSelect id="led-music" label="Кольцо в такт музыке" value={musicLighting} disabled={!!saving}
@@ -273,19 +274,11 @@
                 onchange={(id) => change("music_display", { music_display: id }, () => musicDisplay = id)} />
             </div>
           {/if}
-          <div class="f">
-            <label for="led-lamp">Ночник</label>
-            <SettingSelect id="led-lamp" label="Ночник и лампы" value={lamp || ""} options={[["", "Выключен"], ...lamps]}
-              disabled={!!saving} onchange={(id) => setLamp(id || null)} />
-          </div>
-        </div>
-      </section>
+      </Fold>
     {/if}
 
     {#if supportsDisplay}
-      <section class="sec">
-        <div class="sec-h"><h2>Экран</h2></div>
-        <div class="sec-b">
+      <Fold kind="sec" key="light-screen" title="Экран">
           <div class="f">
             <label for="led-eyes">Анимация во время разговора</label>
             <SettingSelect id="led-eyes" label="Анимация во время разговора" value={eyes} disabled={!!saving}
@@ -302,9 +295,8 @@
               <small>{eyeStyle === "wave" ? "Бегущие тирешки вместо глаз, как в версии 0.10.39. " : ""}Проверка длится 3 секунды. Во время разговора свой клип для события заменяет глаза. Во время музыки выберите «Глаза в такт музыке» выше.</small>
             </div>
           {/if}
-        </div>
-      </section>
-      <DisplayAnimation />
+      </Fold>
+      <Fold kind="sec" key="light-anim" title="Анимации экрана"><DisplayAnimation /></Fold>
     {/if}
     {/if}
 </div>

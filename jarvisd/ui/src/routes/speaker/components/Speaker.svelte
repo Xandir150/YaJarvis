@@ -73,6 +73,7 @@
 </script>
 
 <script>
+  import Fold from "#components/Fold.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
   import SettingRange from "#components/SettingRange.svelte";
   import { onMount } from "svelte";
@@ -415,11 +416,31 @@
   </div>
 {/snippet}
 
-{#snippet wakeFields()}
+{#snippet rangeField(range)}
+  <div class="f">
+    <label for={"speaker-" + range.key}>{range.label}</label>
+    <SettingRange id={"speaker-" + range.key} label={range.label} min={range.min} max={range.max} step={range.step}
+      value={settings[range.key] ?? range.min} format={range.format} disabled={pending.has(range.key)}
+      onchange={(value) => saveRange(range, value)} />
+    {#if range.hint}<small>{range.hint}</small>{/if}
+  </div>
+{/snippet}
 
+{#snippet wakeFields()}
   {@render toggle("Откликаться на слово активации", "wake_enabled", !!settings.wake_enabled,
     (value) => saveToggle("wake_enabled", value, "Джарвис снова слушает", "Джарвис больше не откликается на слово"),
     "Выключите, если Джарвис нужен только по кнопке «Поговорить». Алиса работает в любом случае.")}
+  {@render rangeField(ranges[0])}
+  {#if !state.speaker.wake_model}
+    <p class="note">Модель слова ещё не установлена — пока Джарвиса можно позвать только кнопкой «Поговорить» на главной.</p>
+  {/if}
+{/snippet}
+
+{#snippet gainFields()}
+  {#each ranges.slice(1) as range (range.key)}{@render rangeField(range)}{/each}
+{/snippet}
+
+{#snippet replyFields()}
   {@render toggle("Перебивать ответ словом активации", "wake_interrupt", settings.wake_interrupt !== false,
     (value) => saveToggle("wake_interrupt", value, "Слово активации перебивает ответ", "Слово активации не перебивает ответ"),
     "Отключите, если колонка обрывает свой ответ на первом слове. «Стоп» работает всегда.")}
@@ -449,15 +470,6 @@
   {@render toggle("Проверять имя перед ответом", "wake_check", !!settings.wake_check,
     (value) => saveToggle("wake_check", value, "Сначала проверяю имя, потом отвечаю", "Отклик сразу, как у Алисы"),
     "Меньше ложных срабатываний, но отклик на полсекунды позже.")}
-  {#each ranges as range (range.key)}
-    <div class="f">
-      <label for={"speaker-" + range.key}>{range.label}</label>
-      <SettingRange id={"speaker-" + range.key} label={range.label} min={range.min} max={range.max} step={range.step}
-        value={settings[range.key] ?? range.min} format={range.format} disabled={pending.has(range.key)}
-        onchange={(value) => saveRange(range, value)} />
-      {#if range.hint}<small>{range.hint}</small>{/if}
-    </div>
-  {/each}
 {/snippet}
 
 {#snippet voiceIdFields()}
@@ -484,9 +496,6 @@
       {/if}
     </small>
   </div>
-  {#if !state.speaker.wake_model}
-    <p class="note">Модель слова ещё не установлена — пока Джарвиса можно позвать только кнопкой «Поговорить» на главной.</p>
-  {/if}
 {/snippet}
 
 {#snippet languageFields()}
@@ -603,14 +612,17 @@
   <House />
 {:else if section==="wake"}
 {@render settingSection("Активация", "Общие настройки для всех ассистентов", wakeFields)}
+<Fold kind="sec" key="wake-reply" title="Отклик и перебивание">{@render replyFields()}</Fold>
+<Fold kind="sec" key="wake-gain" title="Усиление микрофона">{@render gainFields()}</Fold>
 {#if state.standalone?.bio_available}
-  {@render settingSection("Голоса", "Колонка узнаёт, кто говорит, и ассистент обращается по имени", voiceIdFields)}
+  <Fold kind="sec" key="wake-voices" title="Голоса" note="кто говорит">{@render voiceIdFields()}</Fold>
 {/if}
-{@render settingSection("Диагностика", "Состояние микрофонов и защита от ложных срабатываний", diagnosticsFields)}
-
+<Fold kind="sec" key="wake-diag" title="Диагностика" note={state.speaker.mics?.broken?.length ? "есть неисправный микрофон" : ""}>{@render diagnosticsFields()}</Fold>
 {#if state.plugin_wakes?.owners?.length || state.plugin_wakes?.commands?.length}
-  {@render settingSection("Голосовой доступ плагинов",
-    "Для команд после имени плагин получает подходящий текст. Для отдельного слова выберите, кому передавать звук на распознавание.", wakeAccess)}
+  <Fold kind="sec" key="wake-plugins" title="Голосовой доступ плагинов">
+    <p class="note">Для команд после имени плагин получает подходящий текст. Для отдельного слова выберите, кому передавать звук на распознавание.</p>
+    {@render wakeAccess()}
+  </Fold>
 {/if}
 
 {:else if section==="light"}

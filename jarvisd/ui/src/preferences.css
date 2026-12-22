@@ -44,6 +44,7 @@
 :is(#view.settings-list,.schedule-sheet .settings-list) h1 {font-size:24px;font-weight:680;letter-spacing:-.03em;line-height:1.24}
 :is(#view.settings-list,.schedule-sheet .settings-list) .ph .sub {font-size:13.5px;line-height:1.5;margin:5px 0 0;color:var(--fg2)}
 :is(#view.settings-list,.schedule-sheet .settings-list) .sec {display:grid;grid-template-columns:minmax(0,1fr);gap:10px;margin:0;padding:0 0 var(--pref-space);border:0}
+:is(#view.settings-list,.schedule-sheet .settings-list) details.sec:not([open]) {padding-bottom:6px}
 :is(#view.settings-list,.schedule-sheet .settings-list) .sec-h {position:static;padding:0;min-width:0}
 :is(#view.settings-list,.schedule-sheet .settings-list) :is(.sec-h h2,.cn-gh h2,.pref-title),.pref-title {font:640 16px/1.38 var(--sans);letter-spacing:-.015em;color:var(--fg);margin:0}
 :is(#view.settings-list,.schedule-sheet .settings-list) .sec-h p {margin:3px 0 0;color:var(--fg2);font-size:13px;line-height:1.45}
