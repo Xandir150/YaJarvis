@@ -190,6 +190,9 @@ mod tests {
         let (app, dir) = ha_bridge::tests::test_app(); // ночь круглые сутки, микрофона нет
         assert_eq!(run(&app, &json!({"action": "say", "text": "Готово"})).await["status"], "night");
         assert_eq!(run(&app, &json!({"action": "ask", "text": "Делаем?", "listen_seconds": 20})).await["status"], "night");
+        // промолчанное объявление остаётся в «пропущенном», вопрос — нет
+        let missed = app.engine.timers.missed_reply("что я пропустил", &app.store.with(|s| s.now())).unwrap();
+        assert!(missed.contains("Готово") && !missed.contains("Делаем"), "{missed}");
         let loud = json!({"action": "ask", "text": "Делаем?", "respect_night": false, "timeout_seconds": 30});
         let v = run(&app, &loud).await;
         assert_eq!(v["status"], "error");
