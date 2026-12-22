@@ -58,7 +58,7 @@ printf '#!/bin/sh\n' > "$D/jarvis-supervisor"; chmod +x "$D/jarvis-supervisor" "
 # временный репозиторий на ветке station1-integration с «форком» — защита должна пропустить его сама
 REPO="$TMP/repo"
 mkdir -p "$REPO/scripts/station1" "$REPO/jarvis"
-cp "$SRC"/*.sh "$SRC/ALLOWED_UNMERGED" "$REPO/scripts/station1/"
+cp "$SRC"/*.sh "$SRC/plugin-index.py" "$SRC/ALLOWED_UNMERGED" "$REPO/scripts/station1/"
 printf 'version = "9.9.9"\n' > "$REPO/jarvis/Cargo.toml"
 cat > "$REPO/build.sh" <<'EOF'
 mkdir -p build/release
@@ -102,7 +102,7 @@ check "перезапусков нет" restarts 0
 echo "битая передача"
 core old
 printf 'good-v3\n' > "$TMP/swap.bin"
-cp "$REPO/scripts/station1/remote-swap.sh" "$D/swap.sh"
+cat "$REPO/scripts/station1/remote-lib.sh" "$REPO/scripts/station1/remote-swap.sh" > "$D/swap.sh"
 printf 'good-v3 broken\n' > "$D/jarvisd.new"
 JARVIS_DIR="$D" JARVIS_RUN="$R" BB="$TMP/bin/bb" sh "$D/swap.sh" swap deadbeef > "$TMP/out" 2>&1 || true
 check "сумма не совпала: ничего не менял" is "$D/jarvisd" old
@@ -122,6 +122,74 @@ rm -f "$REPO/dirty"
 g commit -q --allow-empty -m unpushed
 if release good-v5; then bad "незапушенный HEAD должен останавливать выкатку"; else ok "незапушенный HEAD: отказ"; fi
 g push -q fork station1-integration
+
+echo "плагин: обновление одной командой"
+P="$D/plugins/homeassistant"; PROC="$ST/proc"
+plugin_setup() { rm -rf "$P" "$PROC" "$D/plugin-prev"; mkdir -p "$P" "$PROC"; printf 'old-plugin\n' > "$P/plugin"; printf '{"v":1}\n' > "$P/plugin.json"; echo secret > "$P/data.json"; }
+# перезапуск ядра поднимает и процесс плагина, если файл не «dies»
+cat >> "$D/jarvisd.sh" <<EOF
+rm -rf "$PROC"; mkdir -p "$PROC"
+if [ -f "$P/plugin" ] && ! grep -q dies "$P/plugin" && [ ! -f "$ST/plugin-off" ]; then
+  mkdir -p "$PROC/4242"; ln -s "$P/plugin" "$PROC/4242/exe"
+fi
+exit 0
+EOF
+pack() { # содержимое файла plugin [коммит сборки]
+  _d=$(mktemp -d "$TMP/pkg.XXXXXX"); mkdir -p "$REPO/build/release"
+  printf '%s\n' "$1" > "$_d/plugin"; printf '{"v":2}\n' > "$_d/plugin.json"
+  rm -f "$REPO/build/release/plugin-homeassistant-android-arm64.zip"
+  (cd "$_d" && zip -q "$REPO/build/release/plugin-homeassistant-android-arm64.zip" plugin plugin.json)
+  printf '%s forced=0\n' "${2:-$(g rev-parse HEAD)}" > "$REPO/build/release/plugin-homeassistant.BUILD_COMMIT"
+}
+push() { run env JARVIS_PROC="$PROC" sh "$REPO/scripts/station1/push-plugin.sh" homeassistant "${1:---no-build}"; }
+
+core old; plugin_setup; sh "$D/jarvisd.sh"; pack new-plugin
+check "обновление успешно" push
+check "новый файл" is "$P/plugin" new-plugin
+check "новый манифест" is "$P/plugin.json" '{"v":2}'
+check "прежний сохранён" is "$D/plugin-prev/homeassistant/plugin" old-plugin
+check "данные не тронуты" is "$P/data.json" secret
+check "временных файлов нет" test ! -e "$D/plugin-homeassistant.new"
+
+check "откат по просьбе" push --rollback
+check "вернулась прежняя" is "$P/plugin" old-plugin
+
+core old; plugin_setup; sh "$D/jarvisd.sh"; pack dies-plugin
+if push; then bad "падающий плагин должен откатываться"; else ok "ошибка при падающем плагине"; fi
+check "откат файла" is "$P/plugin" old-plugin
+check "откат манифеста" is "$P/plugin.json" '{"v":1}'
+
+core old; plugin_setup; : > "$ST/plugin-off"; sh "$D/jarvisd.sh"; pack new-plugin
+check "выключенный плагин обновляется" push
+check "файл заменён" is "$P/plugin" new-plugin
+rm -f "$ST/plugin-off"
+
+core old; rm -rf "$P"; pack new-plugin
+if push; then bad "неустановленный плагин: должен быть отказ"; else ok "неустановленный плагин: отказ"; fi
+check "ничего не создано" test ! -e "$P"
+
+core old; plugin_setup; sh "$D/jarvisd.sh"; pack new-plugin deadbeefdeadbeef
+if push; then bad "пакет чужого коммита должен отклоняться"; else ok "пакет чужого коммита: отказ"; fi
+check "плагин не тронут" is "$P/plugin" old-plugin
+
+echo "каталог плагинов: подготовка без выкладки"
+printf '#!/bin/sh\necho "$@" >> "%s/gh.log"\n' "$ST" > "$TMP/bin/gh"; chmod +x "$TMP/bin/gh"
+rm -rf "$REPO/build/release"; mkdir -p "$REPO/build/release"
+_d=$(mktemp -d "$TMP/pkg.XXXXXX"); printf 'bin\n' > "$_d/plugin"
+printf '{"arch":"android-arm64","id":"vpn","name":"VPN","version":"0.3.9","kind":"rust","category":"system","main":"plugin","api":1}\n' > "$_d/plugin.json"
+(cd "$_d" && zip -q "$REPO/build/release/plugin-vpn-android-arm64.zip" plugin plugin.json)
+check "подготовка" run sh "$REPO/scripts/station1/publish-plugins.sh" --no-build
+R="$REPO/build/release/plugins-release"
+check "каталог" python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1]))["plugins"]; assert p[0]["id"]=="vpn" and p[0]["size"]>0 and "main" not in p[0]' "$R/index.json"
+check "сумма пакета" sh -c "cd '$R' && shasum -a 256 -c SHA256SUMS"
+check "без --upload наружу ничего" test ! -e "$ST/gh.log"
+upload() { run env FORK_REPO=someone/YaJarvis sh "$REPO/scripts/station1/publish-plugins.sh" --no-build --upload; }
+printf 'deadbeefdeadbeef forced=0\n' > "$REPO/build/release/plugin-vpn.BUILD_COMMIT"
+if upload; then bad "пакет чужого коммита не выкладывается"; else ok "пакет чужого коммита не выкладывается"; fi
+check "наружу по-прежнему ничего" test ! -e "$ST/gh.log"
+printf '%s forced=0\n' "$(g rev-parse HEAD)" > "$REPO/build/release/plugin-vpn.BUILD_COMMIT"
+check "выкладка с --upload" upload
+check "выложен каталог и суммы" sh -c "grep -q 'index.json.*SHA256SUMS' '$ST/gh.log'"
 
 echo "итого: прошло $PASSED, ошибок $FAILED"
 [ "$FAILED" = 0 ]

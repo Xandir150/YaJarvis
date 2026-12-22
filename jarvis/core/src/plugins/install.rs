@@ -321,22 +321,17 @@ impl Host {
                 use sha2::{Digest, Sha256};
                 let id = plan.manifest.id.clone();
                 let ver = plan.manifest.version.clone();
-                let asset = if plan.manifest.kind == "rust" {
-                    format!("jarvis-plugin-{}.zip", super::arch())
-                } else {
-                    "jarvis-plugin.zip".to_owned()
-                };
                 let actual = hex::encode(Sha256::digest(raw));
-                let base = official_release(&id, Some(&ver));
+                let package = official_release(&id, plan.manifest.kind == "rust", Some(&ver));
                 // Only an explicitly pinned test kit can install a bundled
                 // YouTube build before its public release checksums exist.
                 let bundled = id == "youtube" && ver == "1.1.16"
                     && plan.manifest.kind == "rust"
                     && option_env!("JARVIS_OFFLINE_YOUTUBE_SHA256") == Some(actual.as_str());
-                let verified = bundled || match crate::net::download(&format!("{base}/SHA256SUMS"), 64 << 10).await {
+                let verified = bundled || match crate::net::download(&package.sums, 64 << 10).await {
                     Ok(sums) => std::str::from_utf8(&sums)
                         .ok()
-                        .and_then(|s| jarvis_station::checksum(s, &asset))
+                        .and_then(|s| jarvis_station::checksum(s, &package.asset))
                         .is_some_and(|expected| expected == actual),
                     Err(_) => false,
                 };
@@ -588,16 +583,15 @@ impl Host {
 /// Версия — из каталога; каталог недоступен — последний релиз.
 async fn download_official(id: &str, item: Option<&serde_json::Value>, tmp_path: &Path) -> Result<(), String> {
     let rust = item.map_or(super::modules::official_rust(id), |item| item["kind"] == "rust");
-    let asset = if rust { format!("jarvis-plugin-{}.zip", super::arch()) } else { "jarvis-plugin.zip".to_owned() };
     let version = item
         .and_then(|item| item["version"].as_str())
         .filter(|v| !v.is_empty() && v.len() <= 32 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b)));
-    let base = official_release(id, version);
-    let sums = crate::net::download(&format!("{base}/SHA256SUMS"), 64 << 10).await
+    let package = official_release(id, rust, version);
+    let sums = crate::net::download(&package.sums, 64 << 10).await
         .map_err(|error| format!("Релиз плагина недоступен: {error}"))?;
     let sums = std::str::from_utf8(&sums).map_err(|_| "Неверный список контрольных сумм")?;
-    let expected = jarvis_station::checksum(sums, &asset).ok_or("В релизе плагина нет пакета для этой колонки")?;
-    let actual = download_to_temp(&format!("{base}/{asset}"), ZIP_MAX, tmp_path).await?;
+    let expected = jarvis_station::checksum(sums, &package.asset).ok_or("В релизе плагина нет пакета для этой колонки")?;
+    let actual = download_to_temp(&package.url, ZIP_MAX, tmp_path).await?;
     if actual != expected {
         return Err("Контрольная сумма официального пакета не совпала".into());
     }
@@ -610,16 +604,71 @@ async fn download_official(id: &str, item: Option<&serde_json::Value>, tmp_path:
     Ok(())
 }
 
-/// Где лежит релиз официального плагина. JARVIS_PLUGIN_ASSETS — локальный сервер для проверок.
-fn official_release(id: &str, version: Option<&str>) -> String {
-    if let Some(base) = option_env!("JARVIS_PLUGIN_ASSETS") {
-        return format!("{base}/{id}");
+/// Файлы релиза официального плагина: список контрольных сумм, имя пакета в нём и его адрес.
+#[derive(Debug, PartialEq)]
+struct Package {
+    sums: String,
+    asset: String,
+    url: String,
+}
+
+/// Где лежит релиз официального плагина.
+fn official_release(id: &str, rust: bool, version: Option<&str>) -> Package {
+    package_location(option_env!("JARVIS_PLUGIN_ASSETS"), &super::catalog::github_web(), id, rust, super::arch(), version)
+}
+
+/// JARVIS_PLUGIN_ASSETS бывает двух видов. Релиз GitHub (своя сборка для платформы, которую апстрим не выпускает):
+/// все Rust-пакеты лежат рядом под именами `plugin-<id>-<arch>.zip`, а Lua берутся из репозиториев апстрима.
+/// Любой другой адрес — зеркало для проверок с папкой на каждый плагин.
+fn package_location(assets: Option<&str>, web: &str, id: &str, rust: bool, arch: &str, version: Option<&str>) -> Package {
+    let plain = if rust { format!("jarvis-plugin-{arch}.zip") } else { "jarvis-plugin.zip".to_owned() };
+    let (base, asset) = match assets {
+        Some(base) if super::catalog::release_assets(base) && rust => (base.to_owned(), format!("plugin-{id}-{arch}.zip")),
+        Some(base) if !super::catalog::release_assets(base) => (format!("{base}/{id}"), plain),
+        _ => {
+            let source = super::catalog::official_source(id);
+            let release = match version {
+                Some(version) => format!("download/v{version}"),
+                None => "latest/download".to_owned(),
+            };
+            (format!("{web}/{source}/releases/{release}"), plain)
+        }
+    };
+    Package { sums: format!("{base}/SHA256SUMS"), url: format!("{base}/{asset}"), asset }
+}
+
+#[cfg(test)]
+mod package_tests {
+    use super::package_location;
+
+    const WEB: &str = "https://github.com";
+    const OURS: &str = "https://github.com/someone/YaJarvis/releases/download/station1-android-plugins";
+
+    #[test]
+    fn rust_packages_of_a_fork_release_lie_side_by_side() {
+        let p = package_location(Some(OURS), WEB, "vpn", true, "android-arm64", Some("0.3.9"));
+        assert_eq!(p.sums, format!("{OURS}/SHA256SUMS"));
+        assert_eq!(p.asset, "plugin-vpn-android-arm64.zip");
+        assert_eq!(p.url, format!("{OURS}/plugin-vpn-android-arm64.zip"));
     }
-    let web = super::catalog::github_web();
-    let source = super::catalog::official_source(id);
-    match version {
-        Some(version) => format!("{web}/{source}/releases/download/v{version}"),
-        None => format!("{web}/{source}/releases/latest/download"),
+
+    #[test]
+    fn lua_and_builds_without_override_use_upstream_repositories() {
+        let repo = format!("{WEB}/{}/releases", crate::plugins::catalog::official_source("weather"));
+        for assets in [Some(OURS), None] {
+            let p = package_location(assets, WEB, "weather", false, "android-arm64", Some("1.2.0"));
+            assert_eq!(p.url, format!("{repo}/download/v1.2.0/jarvis-plugin.zip"));
+            assert_eq!(p.sums, format!("{repo}/download/v1.2.0/SHA256SUMS"));
+        }
+        let latest = package_location(None, WEB, "weather", false, "arm64", None);
+        assert_eq!(latest.url, format!("{repo}/latest/download/jarvis-plugin.zip"));
+    }
+
+    #[test]
+    fn local_mirror_keeps_a_folder_per_plugin() {
+        let p = package_location(Some("http://mirror.test:8099"), WEB, "vpn", true, "android-arm64", None);
+        assert_eq!(p.url, "http://mirror.test:8099/vpn/jarvis-plugin-android-arm64.zip");
+        assert_eq!(p.sums, "http://mirror.test:8099/vpn/SHA256SUMS");
     }
 }
 

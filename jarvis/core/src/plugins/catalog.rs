@@ -182,12 +182,53 @@ async fn probe_official_size(web_base: &str, item: &Value, arch: &str) -> Option
     probe_asset_size(&url).await
 }
 
+/// Адрес из JARVIS_PLUGIN_ASSETS — релиз GitHub с пакетами форка (а не зеркало для проверок).
+pub(super) fn release_assets(base: &str) -> bool {
+    base.contains("/releases/download/")
+}
+
+/// Свои пакеты форка заменяют в каталоге апстрима одноимённые записи (версия и размер — свои),
+/// остальные плагины остаются как были.
+fn overlay_items(mut items: Vec<Value>, ours: Vec<Value>) -> Vec<Value> {
+    for own in ours {
+        match items.iter_mut().find(|item| item["id"] == own["id"]) {
+            Some(item) => {
+                let stats: Vec<(&str, Value)> =
+                    ["stars", "updated", "url"].iter().map(|&key| (key, item[key].clone())).collect();
+                *item = own;
+                for (key, value) in stats {
+                    if !value.is_null() {
+                        item[key] = value;
+                    }
+                }
+            }
+            None => items.push(own),
+        }
+    }
+    items
+}
+
 /// Каталог официальных плагинов — `plugins/index.json` ядра. Версии плагинов не привязаны
 /// к версии ядра: каждый выпускается в своём репозитории.
 async fn fetch_official() -> Result<Vec<Value>, String> {
-    if let Some(base) = option_env!("JARVIS_PLUGIN_ASSETS") {
-        return fetch_index(&format!("{base}/index.json")).await;
+    let Some(base) = option_env!("JARVIS_PLUGIN_ASSETS") else {
+        return fetch_upstream().await;
+    };
+    let index = format!("{base}/index.json");
+    if !release_assets(base) {
+        return fetch_index(&index).await;
     }
+    match (fetch_upstream().await, fetch_index(&index).await) {
+        (Ok(items), Ok(ours)) => Ok(overlay_items(items, ours)),
+        (Ok(items), Err(error)) => {
+            log::warn!("plugins: пакеты форка недоступны: {error}");
+            Ok(items)
+        }
+        (Err(_), ours) => ours,
+    }
+}
+
+async fn fetch_upstream() -> Result<Vec<Value>, String> {
     let mut items = fetch_index(&official_url("index.json")).await?;
     // Звёзды и дата обновления — как у плагинов сообщества. Без них каталог всё равно рабочий.
     if let Ok(Ok(found)) = tokio::time::timeout(Duration::from_secs(8), official_repos(&github_api())).await {
@@ -498,6 +539,22 @@ mod tests {
         assert_eq!(items[0]["repo"], crate::DEFAULT_REPO);
         assert!(valid_repo(items[0]["source"].as_str().unwrap()));
         assert_eq!(items[0]["author"], "YaJarvis");
+    }
+
+    #[test]
+    fn fork_packages_replace_upstream_entries() {
+        let upstream = vec![
+            json!({"id":"vpn","version":"0.3.9","stars":5}),
+            json!({"id":"weather","version":"1.2.0"}),
+        ];
+        let ours = vec![json!({"id":"vpn","version":"0.3.10","size":10}), json!({"id":"own","version":"1.0.0"})];
+        let items = overlay_items(upstream, ours);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0], json!({"id":"vpn","version":"0.3.10","size":10,"stars":5}));
+        assert_eq!(items[1]["version"], "1.2.0");
+        assert_eq!(items[2]["id"], "own");
+        assert!(release_assets("https://github.com/a/b/releases/download/tag"));
+        assert!(!release_assets("http://mirror.test:8099"));
     }
 
     #[test]

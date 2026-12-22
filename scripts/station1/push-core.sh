@@ -31,7 +31,7 @@ health() {
 # Выполнить remote-swap.sh на станции; печатает его вывод
 remote() {
   _f=$(mktemp "${TMPDIR:-/tmp}/station1-swap.XXXXXX")
-  { printf 'set -- %s\n' "$*"; cat "$SCRIPTS/remote-swap.sh"; } > "$_f"
+  { printf 'set -- %s\n' "$*"; cat "$SCRIPTS/remote-lib.sh" "$SCRIPTS/remote-swap.sh"; } > "$_f"
   st_run_file "$_f" || true
   rm -f "$_f"
 }
