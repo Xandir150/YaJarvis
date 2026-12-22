@@ -46,6 +46,7 @@
   } = $props();
 
   let automations = $derived(scenarioCatalog?.automations || []);
+  let editable = $derived(scenarioCatalog !== null && scenarioCatalog.editable !== false);
   let haRooms = $derived(scenarioCatalog?.rooms || []);
   let autosLoaded = $derived(scenarioCatalog !== null);
   let vosk = $state.raw(null);
@@ -297,10 +298,11 @@
       const res = await api("POST", "/api/say", {
         text: "Создай в Home Assistant сценарий: " + text,
         speak: false,
+        wait: true,
       });
-      aiNote = res?.reply || res?.text || res?.message || "Готово";
+      // Что получилось, говорит сам ассистент: отказ не выдаём за успех.
+      aiNote = res?.reply || "Ассистент ничего не ответил. Проверьте список сценариев.";
       aiPrompt = "";
-      toast("Сценарий создан");
       await oncreated?.();
     } catch (err) {
       aiError = err.message;
@@ -312,25 +314,29 @@
 </script>
 
 <section class="hero-bar">
-  <div class="cta-group">
-    <button type="button" class="btn primary" onclick={openNewRule}>
-      {@html svg("plus", "ti")} Создать сценарий «Если → То»
-    </button>
-    <button
-      type="button"
-      class={creator === "scene" ? "btn" : "btn ghost"}
-      onclick={() => { editingRule = null; creator = creator === "scene" ? null : "scene"; }}
-    >
-      + Быстрая сцена
-    </button>
-    <button
-      type="button"
-      class={creator === "ai" ? "btn" : "btn ghost"}
-      onclick={() => { editingRule = null; creator = creator === "ai" ? null : "ai"; }}
-    >
-      {@html svg("sparkles", "ti")} Описать словами (ИИ)
-    </button>
-  </div>
+  {#if editable}
+    <div class="cta-group">
+      <button type="button" class="btn primary" onclick={openNewRule}>
+        {@html svg("plus", "ti")} Создать сценарий «Если → То»
+      </button>
+      <button
+        type="button"
+        class={creator === "scene" ? "btn" : "btn ghost"}
+        onclick={() => { editingRule = null; creator = creator === "scene" ? null : "scene"; }}
+      >
+        + Быстрая сцена
+      </button>
+      <button
+        type="button"
+        class={creator === "ai" ? "btn" : "btn ghost"}
+        onclick={() => { editingRule = null; creator = creator === "ai" ? null : "ai"; }}
+      >
+        {@html svg("sparkles", "ti")} Описать словами (ИИ)
+      </button>
+    </div>
+  {:else if scenarioCatalog !== null}
+    <p class="note">Этот сервер только выполняет команды и не сохраняет новые сценарии из Джарвиса. Свой сценарий соберите на вкладке «Сценарии» в верхнем ряду: там можно отметить устройства этого сервера.</p>
+  {/if}
 
   {#if vosk}
     {#if vosk.ok}
