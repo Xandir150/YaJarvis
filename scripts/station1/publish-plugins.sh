@@ -59,6 +59,15 @@ FORK_REPO="${FORK_REPO:-$(git remote get-url fork | sed -n 's#^.*github\.com[:/]
 [ -n "$FORK_REPO" ] || { echo "задайте FORK_REPO (<владелец>/YaJarvis)"; exit 1; }
 set -- "$STAGE"/plugin-*.zip "$STAGE"/index.json "$STAGE"/SHA256SUMS
 if gh release view "$TAG" -R "$FORK_REPO" >/dev/null 2>&1; then
+  # В релизе могут лежать пакеты, которые здесь не собираются: их суммы из SHA256SUMS не теряем,
+  # иначе панель перестанет их ставить.
+  if gh release view "$TAG" -R "$FORK_REPO" --json assets -q '.assets[].name' | grep -qx SHA256SUMS; then
+    old=$(mktemp -d)
+    gh release download "$TAG" -R "$FORK_REPO" -p SHA256SUMS -D "$old" || { echo "не удалось прочитать SHA256SUMS релиза, ничего не выложено"; exit 1; }
+    awk 'NR==FNR {new[$2]=1; print; next} !($2 in new)' "$STAGE/SHA256SUMS" "$old/SHA256SUMS" > "$old/merged"
+    cp "$old/merged" "$STAGE/SHA256SUMS"
+    rm -rf "$old"
+  fi
   gh release upload "$TAG" -R "$FORK_REPO" --clobber "$@"
 else
   gh release create "$TAG" -R "$FORK_REPO" --target station1-integration --prerelease \
