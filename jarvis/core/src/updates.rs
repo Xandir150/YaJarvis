@@ -100,6 +100,14 @@ fn detect_userland(data: &Path) -> Option<&'static str> {
     ])
 }
 
+/// Своя сборка форка (`JARVIS_CORE_PINNED=1` при сборке): ядро ставится только с компьютера,
+/// иначе релиз оригинала ночью затрёт правки.
+pub fn core_pinned() -> bool {
+    option_env!("JARVIS_CORE_PINNED") == Some("1")
+}
+
+const PINNED_REPLY: &str = "Эта сборка обновляется с компьютера: релиз из интернета затёр бы её.";
+
 #[derive(Default)]
 struct Status {
     checked: Option<Instant>,
@@ -119,6 +127,9 @@ pub struct Updater {
 
 impl Updater {
     fn can_apply(&self, image: &Image) -> bool {
+        if core_pinned() {
+            return false;
+        }
         plugins::newer(&image.version, crate::version())
             || (image.version == crate::version()
                 && !same_modules(&image.modules, &plugins::compiled_modules()))
@@ -194,7 +205,7 @@ impl Updater {
         let s = self.status.lock().unwrap();
         let settings = self.store.get();
         let previous = std::fs::read_to_string(self.data.join(FAILURE)).unwrap_or_default();
-        json!({"version":crate::version(),"repo":self.repo(),"check":settings.update_check,"auto":settings.update_auto,
+        json!({"version":crate::version(),"pinned":core_pinned(),"repo":self.repo(),"check":settings.update_check,"auto":settings.update_auto,
             "auto_official":settings.auto_official_plugins(),"auto_community":settings.auto_community_plugins(),
             "asset":format!("jarvisd-{}", jarvis_station::arch()), "stats":!settings.no_stats,
             "latest":s.candidate.as_ref().map(|c| &c.image.version),"notes":s.candidate.as_ref().map(|c| &c.notes),
@@ -395,6 +406,9 @@ impl Updater {
             .operation
             .try_lock()
             .map_err(|_| "Обновление уже идёт")?;
+        if core_pinned() {
+            return Err(PINNED_REPLY.into());
+        }
         self.require_supervisor(module)?;
         self.status.lock().unwrap().busy = "скачиваю обновление".into();
         let result = async {
@@ -492,6 +506,9 @@ impl Updater {
             .operation
             .try_lock()
             .map_err(|_| "Обновление уже идёт")?;
+        if core_pinned() {
+            return Err(PINNED_REPLY.into());
+        }
         self.require_supervisor(module)?;
         let path =
             std::env::temp_dir().join(format!("jarvis-upload-{}", crate::settings::rand_hex(6)));

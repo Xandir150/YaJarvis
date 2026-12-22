@@ -117,55 +117,63 @@
     <section class="sec">
       <div class="sec-h"><h2>Версия Джарвиса</h2><p>Прошивка колонки, ручное обновление и проверка релизов</p></div>
       <div class="sec-b">
-        <div class="f">
-          <label for="upd-check">Текущая версия</label>
-          <span class="ctl upd-ctl">
-            <button id="upd-check" class="btn" type="button" disabled={!!pending} onclick={checkNow}>
-              {@html icon("refresh")}
-              {pending === "check" ? "Проверяю…" : "Проверить"}
-            </button>
-            <label class={["btn ghost upd-file", styles.file]} data-tip={`Поставить файл ${update.asset} с компьютера`}>
-              {@html icon("upload")}
-              Файлом…
-              <input type="file" disabled={!!pending} onchange={installFile}>
-            </label>
-            <a class="btn ghost" href={releasesUrl} target="_blank" rel="noopener noreferrer" data-tip="Все релизы на GitHub">
-              GitHub {@html icon("ext")}
-            </a>
-          </span>
-          <small class="upd-ver">
-            <strong class="mono">{update.version}</strong>
-            {#if update.busy}
-              <span class={[styles.pill, styles.pillBusy]}><span class="spin"></span>{update.busy}…</span>
-            {:else if update.available}
-              <span class={[styles.pill, styles.pillAccent]}>Доступна {update.latest}</span>
-            {:else if update.latest}
-              <span class={[styles.pill, styles.pillOk]}>Актуальная</span>
-            {/if}
-            {#if update.checked}<span>· проверено {update.checked}</span>{/if}
-          </small>
-          <small>Через «Файлом…» можно установить новую сборку или откатиться на прошлую версию (скачайте <span class="mono">{update.asset}</span> из релизов GitHub).</small>
-        </div>
-
-        {#if update.error}
-          <p class="err" role="alert">{update.error}</p>
-        {/if}
-
-        {#if update.available}
+        {#if update.pinned}
           <div class="f">
-            <label for="upd-install">Доступна версия {update.latest}</label>
-            <button id="upd-install" class="btn primary" type="button" disabled={!!pending} onclick={install}>
-              {pending === "install" ? "Скачиваю…" : `Обновить до ${update.latest}`}
-            </button>
-            <small>Обновление по воздуху · <a href={releaseUrl} target="_blank" rel="noopener noreferrer">Страница релиза ↗</a></small>
+            <span class="lbl">Текущая версия</span>
+            <small class="upd-ver"><strong class="mono">{update.version}</strong></small>
+            <small>Это своя сборка: ядро ставится с компьютера, а обновление из релизов отключено, чтобы не затереть правки.</small>
           </div>
-        {/if}
+        {:else}
+          <div class="f">
+            <label for="upd-check">Текущая версия</label>
+            <span class="ctl upd-ctl">
+              <button id="upd-check" class="btn" type="button" disabled={!!pending} onclick={checkNow}>
+                {@html icon("refresh")}
+                {pending === "check" ? "Проверяю…" : "Проверить"}
+              </button>
+              <label class={["btn ghost upd-file", styles.file]} data-tip={`Поставить файл ${update.asset} с компьютера`}>
+                {@html icon("upload")}
+                Файлом…
+                <input type="file" disabled={!!pending} onchange={installFile}>
+              </label>
+              <a class="btn ghost" href={releasesUrl} target="_blank" rel="noopener noreferrer" data-tip="Все релизы на GitHub">
+                GitHub {@html icon("ext")}
+              </a>
+            </span>
+            <small class="upd-ver">
+              <strong class="mono">{update.version}</strong>
+              {#if update.busy}
+                <span class={[styles.pill, styles.pillBusy]}><span class="spin"></span>{update.busy}…</span>
+              {:else if update.available}
+                <span class={[styles.pill, styles.pillAccent]}>Доступна {update.latest}</span>
+              {:else if update.latest}
+                <span class={[styles.pill, styles.pillOk]}>Актуальная</span>
+              {/if}
+              {#if update.checked}<span>· проверено {update.checked}</span>{/if}
+            </small>
+            <small>Через «Файлом…» можно установить новую сборку или откатиться на прошлую версию (скачайте <span class="mono">{update.asset}</span> из релизов GitHub).</small>
+          </div>
 
-        {#if cleanNotes}
-          <div class="f upd-notes-row">
-            <span class="lbl">Что нового{update.latest ? ` в ${update.latest}` : ""}</span>
-            <div class={styles.notes}>{@html renderMarkdown(cleanNotes)}</div>
-          </div>
+          {#if update.error}
+            <p class="err" role="alert">{update.error}</p>
+          {/if}
+
+          {#if update.available}
+            <div class="f">
+              <label for="upd-install">Доступна версия {update.latest}</label>
+              <button id="upd-install" class="btn primary" type="button" disabled={!!pending} onclick={install}>
+                {pending === "install" ? "Скачиваю…" : `Обновить до ${update.latest}`}
+              </button>
+              <small>Обновление по воздуху · <a href={releaseUrl} target="_blank" rel="noopener noreferrer">Страница релиза ↗</a></small>
+            </div>
+          {/if}
+
+          {#if cleanNotes}
+            <div class="f upd-notes-row">
+              <span class="lbl">Что нового{update.latest ? ` в ${update.latest}` : ""}</span>
+              <div class={styles.notes}>{@html renderMarkdown(cleanNotes)}</div>
+            </div>
+          {/if}
         {/if}
       </div>
     </section>
@@ -179,7 +187,7 @@
             onchange={setCheck} />
           <small>{update.repo ? "Раз в 6 часов колонка смотрит GitHub и показывает на главной, что вышло." : "Укажите репозиторий обновлений или выберите файл с компьютера."}</small>
         </div>
-        {#each AUTO as [key, title, hint] (key)}
+        {#each AUTO.filter(([key]) => !(update.pinned && key === "auto")) as [key, title, hint] (key)}
           <div class="f">
             <label for={"upd-" + key}>{title}</label>
             <SettingSelect id={"upd-" + key} label={title} value={!!update.check && !!update[key]} disabled={!!pending}

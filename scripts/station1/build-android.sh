@@ -7,6 +7,8 @@ cd "$(dirname "$0")/../.."
 guard_check
 rm -f build/release/BUILD_COMMIT
 . scripts/station1/env-android.sh
+# Обновление ядра из релизов в нашей сборке выключено: оно бы затёрло правки форка
+export JARVIS_CORE_PINNED=1
 export VERSION="${VERSION:-0.10.39-android}" STATION_ARCHES=android-arm64 STATION_CORE_ONLY="${STATION_CORE_ONLY:-1}"
 nice -n 15 sh build.sh
 # Какой коммит собран: push-core.sh откажется выкатывать сборку чужого коммита
