@@ -730,6 +730,8 @@ pub struct Settings {
     pub speaker_room: String,
     /// Кнопки любимых сцен на главной панели: `scene.x`, `script.x` или `home:<id>` своего сценария.
     pub home_favorites: Vec<String>,
+    /// Сцена Home Assistant на двойное касание «Алисы»; пусто — слушать без слова активации.
+    pub double_tap_scene: String,
     pub volume: i64,
     #[serde(default = "default_music_volume")]
     pub music_volume: i64,
@@ -905,6 +907,7 @@ impl Default for Settings {
             gemini4_added: false,
             speaker_room: String::new(),
             home_favorites: vec![],
+            double_tap_scene: String::new(),
             volume: 40,
             music_volume: DEFAULT_MUSIC_VOLUME,
             alice_duck: true,
