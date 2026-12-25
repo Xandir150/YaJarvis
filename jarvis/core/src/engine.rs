@@ -1650,6 +1650,8 @@ impl Engine {
                 let bnr_wake = !e.data.join("no-bnr-wake").exists();
                 let mut det_bnr: Option<crate::wake::Detector> = None;
                 let mut wake_trace = crate::wake::WakeTrace::default();
+                // Диагностика слуха: раз в минуту уровень микрофона и лучшая оценка слова (rms, пик по i16).
+                let (mut mic_t, mut mic_pk, mut mic_ss, mut mic_n, mut mic_mp) = (Instant::now(), 0.0f64, 0.0f64, 0usize, 0.0f32);
                 let mut reported_input = false;
                 if e.mic.is_muted() {
                     log::info!("слово активации: при запуске микрофон выключен");
@@ -1856,6 +1858,17 @@ impl Engine {
                             min_prob: if live.is_some() && e.player.playing() && e.st.lock().unwrap().playback_started_at.is_some() { WAKE_INTERRUPT_MIN_PROB } else { 0.0 },
                         });
                     let hit = if ready && enabled && !mic_muted { det.feed_in(&raw, tuning) } else { None };
+                    mic_pk = mic_pk.max(peak(&raw));
+                    mic_ss += raw.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>();
+                    mic_n += raw.len();
+                    mic_mp = mic_mp.max(det.last_prob());
+                    if mic_t.elapsed() >= Duration::from_secs(60) {
+                        log::info!(
+                            "микрофон: за минуту rms {:.0}, пик {:.0}, лучшая оценка слова {:.2}",
+                            (mic_ss / mic_n.max(1) as f64).sqrt(), mic_pk, mic_mp
+                        );
+                        (mic_t, mic_pk, mic_ss, mic_n, mic_mp) = (Instant::now(), 0.0, 0.0, 0, 0.0);
+                    }
                     if !reported_input && ready && enabled && !mic_muted
                         && raw.windows(2).any(|p| p[0] != p[1])
                     {
