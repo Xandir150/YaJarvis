@@ -78,4 +78,6 @@ rustup target add aarch64-linux-android
 ANDROID_NDK_HOME=/path/to/ndk STATION_ARCHES=android-arm64 sh build.sh
 ```
 
+Официальный релиз Android пока не выпускается: release.yml не менялся, Android собирается вручную или проверяется отдельной задачей `android` в CI.
+
 Результат в `build/release`: `station-android-arm64.zip` (маркер `android`, `jarvisd`, `jarvis-supervisor`, `jarvisd.sh`, `vqe_tap-arm64.so`, `mini1-pcm`, модели слова активации), `jarvisd-android-arm64`, плагины `plugin-<id>-android-arm64.zip`, `rust-builds.json` и `SHA256SUMS`. Чтобы пропустить плагины, задайте `STATION_CORE_ONLY=1`. Для Windows есть `build.ps1` с теми же переменными. Установщик можно проверить с локальным пакетом: `JARVIS_SETUP_PAYLOAD=<папка с station-android-arm64.zip>`.
