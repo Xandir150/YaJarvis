@@ -798,6 +798,7 @@ mod tests {
         let manifest = include_str!("../../../../plugins/shopping-list/plugin.json").replace("0.11.2", "0.1.0");
         std::fs::write(plugin.join("plugin.json"), manifest).unwrap();
         std::fs::write(plugin.join("main.lua"), include_str!("../../../../plugins/shopping-list/main.lua")).unwrap();
+        std::fs::write(plugin.join("icon.svg"), include_str!("../../../../plugins/shopping-list/icon.svg")).unwrap();
         let host = Host::new(dir.clone(), Hooks::default());
         host.load().await;
         assert_eq!(host.list()[0]["running"], true, "{:?}", host.list());
@@ -820,17 +821,19 @@ mod tests {
         assert_eq!(say("что купить").await.unwrap(), "Список покупок пуст.");
         assert_eq!(say("верни список покупок").await.unwrap(), "Вернул список покупок.");
         assert!(say("пришли список покупок в телеграм").await.unwrap().contains("Telegram-бот"));
-        assert!(host.list()[0].to_string().contains("Купить (3)"), "{:?}", host.list());
+        assert!(host.list()[0].to_string().contains("В списке 3 позиции"), "{:?}", host.list());
 
         let act = async |action: &str, step: &str, value: &str| {
             let input = serde_json::from_value(json!({"step":step,"value":value})).unwrap();
             host.card_action("shopping-list", action, input).await.unwrap()
         };
-        assert_eq!(act("show", "", "").await["message"], "1. хлеб\n2. сыр\n3. туалетная бумага");
+        assert_eq!(act("show", "", "").await["message"], "хлеб · сыр · туалетная бумага");
         assert_eq!(act("add", "", "").await["prompt"]["type"], "text");
         act("add", "items", "гречка, лук").await;
         assert_eq!(act("remove", "", "").await["prompt"]["options"].as_array().unwrap().len(), 5);
-        act("remove", "item", "сыр").await;
+        let next = act("remove", "item", "сыр").await;
+        assert_eq!(next["message"], "Вычеркнул: сыр.");
+        assert_eq!(next["prompt"]["options"].as_array().unwrap().len(), 4);
         assert_eq!(act("clear", "", "").await["prompt"]["type"], "select");
         act("clear", "confirm", "no").await;
         assert_eq!(say("что купить").await.unwrap(), "В списке покупок: хлеб, туалетная бумага, гречка, лук.");
@@ -839,7 +842,7 @@ mod tests {
         for i in 0..120 {
             act("add", "items", &format!("очень длинное название товара номер {i} с подробностями и уточнениями")).await;
         }
-        assert!(act("show", "", "").await["message"].as_str().unwrap().contains("Всего позиций: 100"));
+        assert!(act("show", "", "").await["message"].as_str().unwrap().contains("всего позиций: 100"));
         assert_eq!(act("remove", "", "").await["prompt"]["options"].as_array().unwrap().len(), 100);
 
         // Список переживает перезапуск ядра.

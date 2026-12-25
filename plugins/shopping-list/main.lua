@@ -22,9 +22,17 @@ local function clean(s)
   return s
 end
 
+-- В карточке только счётчик: сам список открывается кнопкой «Показать».
 local function summary(items)
-  if #items == 0 then return 'Список покупок пуст' end
-  return cut('Купить (' .. #items .. '): ' .. table.concat(items, ', '), 200)
+  local n = #items
+  if n == 0 then return 'Список пуст' end
+  local word = 'позиций'
+  if n % 10 == 1 and n % 100 ~= 11 then
+    word = 'позиция'
+  elseif n % 10 >= 2 and n % 10 <= 4 and (n % 100 < 12 or n % 100 > 14) then
+    word = 'позиции'
+  end
+  return 'В списке ' .. n .. ' ' .. word
 end
 
 local function save(items)
@@ -250,19 +258,19 @@ local function tool(args)
   return 'Неизвестное действие со списком покупок.'
 end
 
-local function numbered(items)
+-- Панель склеивает переносы строк, поэтому позиции разделены точками.
+local function shown(items)
   if #items == 0 then return 'Список покупок пуст.' end
-  local lines = {}
-  for i, item in ipairs(items) do lines[#lines + 1] = i .. '. ' .. item end
-  local text = table.concat(lines, '\n')
+  local text = table.concat(items, ' · ')
   if utf8.len(text) > 500 then
-    text = cut(text, 450) .. '…\nВсего позиций: ' .. #items
+    local tail = '… всего позиций: ' .. #items
+    text = cut(text, 500 - utf8.len(tail)) .. tail
   end
   return text
 end
 
 local function panel(req)
-  if req.action == 'show' then return { message = numbered(load('items')) } end
+  if req.action == 'show' then return { message = shown(load('items')) } end
   if req.action == 'send' then return { message = cut(send(), 500) } end
   if req.action == 'add' then
     if req.step == '' then
@@ -271,14 +279,14 @@ local function panel(req)
     return { message = cut(add(names_of(req.value)), 500) }
   end
   if req.action == 'remove' then
+    local message
+    if req.step ~= '' then message = cut(remove({ req.value }), 500) end
     local items = load('items')
-    if req.step == '' then
-      if #items == 0 then return { message = 'Список покупок пуст.' } end
-      local options = {}
-      for i, item in ipairs(items) do options[i] = { value = item, label = item } end
-      return { prompt = { step = 'item', type = 'select', label = 'Что вычеркнуть', options = options } }
-    end
-    return { message = cut(remove({ req.value }), 500) }
+    if #items == 0 then return { message = message or 'Список покупок пуст.' } end
+    -- Выбор остаётся открытым: в магазине вычёркивают подряд.
+    local options = {}
+    for i, item in ipairs(items) do options[i] = { value = item, label = item } end
+    return { message = message, prompt = { step = 'item', type = 'select', label = 'Что вычеркнуть', options = options } }
   end
   if req.action == 'clear' then
     if req.step == '' then
