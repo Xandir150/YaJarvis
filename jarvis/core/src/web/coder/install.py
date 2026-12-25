@@ -18,6 +18,14 @@ VERSION = __VERSION__
 SKILL = __SKILL__
 
 ROOT = Path.home() / ".yacoder"
+# Значок в списке плагинов Codex: приглашение терминала и звук.
+ICON = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">'
+    '<rect width="256" height="256" rx="56" fill="#FF9044"/>'
+    '<g fill="none" stroke="#fff" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M54 86l42 42-42 42M108 176h38"/><path d="M162 100a40 40 0 0 1 0 56M188 76a76 76 0 0 1 0 104"/>'
+    '</g></svg>\n'
+)
 ABOUT = "Голосовая связь с кодером через Джарвиса"
 # Дольше самого долгого вопроса: сам вопрос, ожидание ответа и очередь на занятой колонке.
 TOOL_TIMEOUT_S = 420
@@ -92,7 +100,13 @@ def build():
     write(plugin / ".codex-plugin" / "plugin.json", {
         "name": "yacoder", "version": VERSION, "description": ABOUT,
         "mcpServers": "./.mcp.json", "skills": "./skills/",
+        "interface": {
+            "displayName": "Yacoder", "shortDescription": ABOUT, "developerName": "YaJarvis",
+            "category": "Developer Tools", "brandColor": "#FF9044",
+            "composerIcon": "./assets/icon.svg", "logo": "./assets/icon.svg",
+        },
     })
+    write(plugin / "assets" / "icon.svg", ICON)
     write(plugin / ".mcp.json", {"mcpServers": {"yacoder": {
         "type": "http", "url": url, "http_headers": auth, "tool_timeout_sec": TOOL_TIMEOUT_S,
     }}})

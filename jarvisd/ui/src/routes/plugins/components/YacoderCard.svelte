@@ -1,7 +1,7 @@
 <script>
   // Yacoder: одна кнопка даёт команду, которая ставит плагин в Claude Code и Codex на компьютере.
   import { onMount } from "svelte";
-  import { api, copyText, toast } from "#helpers/core.js";
+  import { api, copyText, icon, toast } from "#helpers/core.js";
 
   let info = $state.raw(null);
   let command = $state("");
@@ -38,24 +38,61 @@
 </script>
 
 {#if info}
-  <div class="card" data-yacoder>
-    <h3>Yacoder: голос для Claude Code и Codex</h3>
-    <p class="note">Напишите агенту «общаемся через Джарвиса», и он будет спрашивать голосом и слушать ответ. Колонка и компьютер должны быть в одной сети.</p>
-    {#if command}
-      <div class="f">
-        <label for="yacoder-command">Выполните эту команду в терминале на компьютере (macOS или Linux)</label>
-        <input id="yacoder-command" class="code" readonly value={command} onfocus={(event) => event.currentTarget.select()}>
+  <section class="sec yac-sec" data-yacoder>
+    <div class="sec-b">
+      <div class="yac-row">
+        <span class="yac-ic" class:on={info.connected}>{@html icon("terminal")}</span>
+        <span class="yac-t">
+          <b>Yacoder</b>
+          <small>Claude Code и Codex спрашивают вас голосом.</small>
+          {#if info.connected || command}
+            <small>Напишите агенту <span class="yac-say">«общаемся через Джарвиса»</span>.</small>
+          {/if}
+        </span>
+        <div class="yac-actions">
+          {#if command}
+            <button type="button" class="btn" onclick={() => command = ""}>Скрыть</button>
+          {:else}
+            <button type="button" class="btn" disabled={busy} onclick={connect}>{info.connected ? "Ещё компьютер" : "Подключить"}</button>
+            {#if info.connected}
+              <button type="button" class="btn ghost danger" disabled={busy} onclick={disconnect}>Отключить</button>
+            {/if}
+          {/if}
+        </div>
       </div>
-    {/if}
-    <div class="row">
       {#if command}
-        <button type="button" class="btn" onclick={copy}>Скопировать команду</button>
-      {:else}
-        <button type="button" class="btn" disabled={busy} onclick={connect}>{info.connected ? "Подключить ещё компьютер" : "Подключить"}</button>
-      {/if}
-      {#if info.connected}
-        <button type="button" class="btn ghost danger" disabled={busy} onclick={disconnect}>Отключить</button>
+        <div class="yac-cmd">
+          <span>Выполните в терминале на компьютере из той же сети (macOS или Linux):</span>
+          <div class="yac-line">
+            <code data-yacoder-command>{command}</code>
+            <button type="button" class="btn" onclick={copy}>Копировать</button>
+          </div>
+        </div>
       {/if}
     </div>
-  </div>
+  </section>
 {/if}
+
+<style>
+  .yac-row {display:grid;grid-template-columns:36px minmax(0,1fr) auto;align-items:center;gap:14px}
+  .yac-ic {display:grid;place-items:center;width:36px;height:36px;border-radius:10px;background:var(--raise);color:var(--fg2)}
+  .yac-ic.on {color:#ff9044;background:rgb(255 144 68 / .13)}
+  .yac-ic :global(.ic) {width:18px;height:18px}
+  .yac-t {display:grid;gap:2px;min-width:0}
+  .yac-t b {font-size:14px;font-weight:620}
+  .yac-t small {font-size:12.5px;line-height:1.45;color:var(--fg2)}
+  .yac-actions {display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+  .yac-row .btn {min-width:112px;justify-content:center}
+  .yac-cmd {display:grid;gap:8px}
+  .yac-cmd > span {font-size:12.5px;line-height:1.45;color:var(--fg2)}
+  .yac-say {white-space:nowrap}
+  .yac-line {display:flex;gap:8px;align-items:flex-start}
+  .yac-line code {flex:1;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font:12px/18px var(--mono);overflow-wrap:anywhere;user-select:all}
+  .yac-line .btn {flex:none}
+  @media (max-width:560px) {
+    .yac-row {grid-template-columns:36px minmax(0,1fr)}
+    .yac-actions {grid-column:2;justify-content:flex-start}
+    .yac-line {flex-direction:column;align-items:flex-start}
+    .yac-line code {flex:none;align-self:stretch}
+  }
+</style>
