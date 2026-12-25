@@ -1367,8 +1367,8 @@ impl Store {
             Err(e) => return Err(e),
         };
         let Some(data) = data else {
-            let mut s = Settings { vol_scale: 2, ..Default::default() }; // новая установка — сразу в новой шкале громкости
-            default_auto_switch(&mut s);
+            // новая установка — сразу в новой шкале громкости и с переключением при отказе
+            let s = Settings { vol_scale: 2, chatgpt_auto_switch: true, vpn_auto_switch: true, ..Default::default() };
             let hot = Arc::new(Hot::new(&s));
             let st = Store { inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot };
             st.save(&st.inner.read().unwrap())?;
@@ -1704,21 +1704,18 @@ mod tests {
     }
 
     #[test]
-    fn failover_is_enabled_once_and_then_follows_the_owner() {
+    fn failover_is_on_for_a_new_install_and_untouched_for_an_old_one() {
         let dir = std::env::temp_dir().join(format!("jarvis-auto-{}", rand_hex(4)));
         fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("settings.json");
         let both = |st: &Store| st.with(|s| (s.chatgpt_auto_switch, s.vpn_auto_switch));
-        assert_eq!(both(&Store::open(&p).unwrap()), (true, true), "новая установка");
-        fs::write(&p, r#"{"chatgpt_auto_switch":false}"#).unwrap();
-        let st = Store::open(&p).unwrap();
-        assert_eq!(both(&st), (true, true), "один раз включаем и тем, кто ставил раньше");
-        st.update(|s| {
-            (s.chatgpt_auto_switch, s.vpn_auto_switch) = (false, false);
-            Ok::<(), io::Error>(())
-        })
-        .unwrap();
-        assert_eq!(both(&Store::open(&p).unwrap()), (false, false), "выключенное хозяином не включаем снова");
+        let fresh = dir.join("fresh.json");
+        assert_eq!(both(&Store::open(&fresh).unwrap()), (true, true), "новая установка");
+        let old = dir.join("old.json");
+        fs::write(&old, r#"{"chatgpt_auto_switch":false}"#).unwrap();
+        assert_eq!(both(&Store::open(&old).unwrap()), (false, false), "у прежней установки всё как было");
+        let kept = dir.join("kept.json");
+        fs::write(&kept, r#"{"vpn_auto_switch":true}"#).unwrap();
+        assert_eq!(both(&Store::open(&kept).unwrap()), (false, true), "включённое хозяином остаётся");
         let _ = fs::remove_dir_all(dir);
     }
 
