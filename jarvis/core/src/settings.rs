@@ -656,6 +656,9 @@ pub struct Settings {
     pub home_assistant: Value,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ha_bridge_token: String,
+    /// Токен Yacoder: кодеры через него только говорят и спрашивают.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub coder_token: String,
     pub ha_sound_target: String,
     /// Чем слушать фразы-активаторы: пусто — плагин «Быстрые фразы» (Vosk), `station` — распознавание Яндекса.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -862,6 +865,7 @@ impl Default for Settings {
         Settings {
             home_assistant: Value::Object(Map::new()),
             ha_bridge_token: String::new(),
+            coder_token: String::new(),
             ha_sound_target: String::new(),
             ha_phrase_engine: String::new(),
             ha_phrases: vec![],

@@ -19,6 +19,7 @@ mod device;
 mod wake_profiles;
 mod yandex_login;
 mod training;
+mod coder;
 mod ha_bridge;
 pub(crate) mod voice_link;
 mod homeassistant;
@@ -73,6 +74,7 @@ pub struct Web {
     pub(crate) ha_announce_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) ha_announce_lock: Arc<tokio::sync::Mutex<()>>,
     wake_update:Arc<tokio::sync::Mutex<()>>,
+    pub(crate) coder: coder::Sessions,
     pub(crate) sale_prep_lock: Arc<tokio::sync::Mutex<()>>,
     fails: Mutex<HashMap<IpAddr, auth::Fail>>,
     reset_at: Mutex<Option<Instant>>,
@@ -101,7 +103,9 @@ impl Web {
             sale_prep_lock: sale_prep_lock.clone(),
         };
         let wifi_setup = crate::wifi_ap::WifiSetupManager::new(engine.clone(), mdns.clone(), maintenance);
+        let coder = coder::Sessions::load(&data_dir);
         Arc::new(Web {
+            coder,
             store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater, wifi_setup, mdns,
             ha_announce_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ha_announce_lock: Arc::default(),
@@ -346,6 +350,7 @@ pub fn router(app: App) -> Router {
         .route("/api/hw/loopback", post(standalone::hw_loopback))
         .route("/api/standalone/no-alice", post(standalone::no_alice))
         .route("/api/standalone/reboot", post(standalone::reboot))
+        .route("/api/coder", get(coder::info).post(coder::connect).delete(coder::disconnect))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::require));
     let ha_bridge = Router::new()
         .route("/api/ha/status", get(ha_bridge::status))
@@ -358,6 +363,12 @@ pub fn router(app: App) -> Router {
         .route("/api/ha/phrases/{id}/generate", post(ha_bridge::phrases_generate))
         .route("/api/ha/phrases/{id}/play", post(ha_bridge::phrases_play))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::require_ha_bridge));
+    let coder_bridge = Router::new()
+        .route("/api/coder/mcp", post(coder::mcp))
+        // события хуков несут текст ответа агента и бывают больше обычного запроса панели
+        .route("/api/coder/hook", post(coder::hook).layer(DefaultBodyLimit::max(4 << 20)))
+        .route("/api/coder/install.py", get(coder::installer))
+        .route_layer(middleware::from_fn_with_state(app.clone(), coder::require_token));
     Router::new()
         .route("/healthz", get(|State(app): State<App>| async move {
             Json(json!({
@@ -372,6 +383,7 @@ pub fn router(app: App) -> Router {
         .route("/api/logout", post(auth::logout))
         .route("/api/setup", post(auth::setup))
         .merge(ha_bridge)
+        .merge(coder_bridge)
         .merge(api)
         .route("/api/{*rest}", any(not_ported))
         .fallback(get(ui::serve))
@@ -402,7 +414,9 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr
     if app.store.with(|s| s.lan_only) && !local_ip(peer.ip()) {
         return (StatusCode::FORBIDDEN, "Доступ только из домашней сети").into_response();
     }
-    let has_bearer = req.uri().path().starts_with("/api/ha/") && auth::valid_bearer(&app, req.headers());
+    let path = req.uri().path();
+    let has_bearer = path.starts_with("/api/ha/") && auth::valid_bearer(&app, req.headers())
+        || path.starts_with("/api/coder/") && coder::valid_token(&app, req.headers());
     if req.method() != Method::GET && !has_bearer && req.headers().get("x-jarvis").is_none_or(|v| v != "1") {
         return (StatusCode::FORBIDDEN, "нужен заголовок X-Jarvis").into_response();
     }
