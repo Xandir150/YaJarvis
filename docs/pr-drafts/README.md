@@ -29,3 +29,4 @@ PR открываются в статусе Draft (22.12.2026) и в Ready for r
 | Запасной аккаунт ChatGPT и запасной VPN-сервер подключаются сами | [текст](22-account-fallback.md) | [newfpv/YaJarvis#184](https://github.com/newfpv/YaJarvis/pull/184) (`pr-account-fallback`) |
 | Яндекс Музыка: вход по коду, без копирования ссылки | [текст](23-yandex-code-login.md) | [newfpv/YaJarvis#185](https://github.com/newfpv/YaJarvis/pull/185) (`pr-yandex-code-login`) |
 | Панель: своя иконка плагина видна в меню и поиске | [текст](25-panel-plugin-icon.md) | [newfpv/YaJarvis#227](https://github.com/newfpv/YaJarvis/pull/227) (`pr-panel-plugin-icon`) |
+| Плагины: после удаления на колонке не остаётся данных и процессов | [текст](26-plugin-cleanup.md) | [newfpv/YaJarvis#231](https://github.com/newfpv/YaJarvis/pull/231) (`pr-plugin-cleanup`) |
