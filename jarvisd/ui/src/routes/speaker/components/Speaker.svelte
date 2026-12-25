@@ -59,6 +59,16 @@
     message: "Громкость музыки сохранена",
   };
 
+  const aliceDuckRange = {
+    key: "alice_duck_db",
+    label: "Насколько приглушать",
+    min: 6,
+    max: 30,
+    step: 2,
+    format: (value) => `−${value} дБ`,
+    message: "Глубина приглушения сохранена",
+  };
+
   const nightDefaults = { enabled: false, from: "23:00", to: "08:00", voice: 20, bright: 10, speaker: 3 };
 </script>
 
@@ -71,6 +81,7 @@
   import { goto } from "$app/navigation";
   import { settingFor } from "#helpers/preferences.js";
   import House from "./House.svelte";
+  import VoiceId from "./VoiceId.svelte";
   import Rooms from "./Rooms.svelte";
   import SystemSounds from "./SystemSounds.svelte";
   import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
@@ -92,6 +103,23 @@
   let language = $derived(settings.language ?? "ru");
   let current = $derived(settingFor(page.url));
   let section = $derived(current?.[2].split("#")[1] || "audio");
+  let supportsBattery = $derived(state.speaker?.model_id === "mini3pro");
+  let battery = $state.raw(null);
+  let readingBattery = $state(false);
+  async function readBattery() {
+    readingBattery = true;
+    try {
+      battery = await api("POST", "/api/hw/battery", {}, { signal });
+    } catch (e) {
+      if (!signal.aborted) toast(e.message);
+    } finally {
+      readingBattery = false;
+    }
+  }
+  $effect(() => {
+    if (section === "system" && supportsBattery) void readBattery();
+    else battery = null;
+  });
   $effect(() => {
     if (section === "wake") void checkMics();
   });
@@ -111,6 +139,14 @@
     catch { vqe = null; }
   }
   let night = $derived({ ...nightDefaults, ...settings.night });
+  let tapScenes = $state.raw([]);
+  let haOn = $derived(!!state.home_assistant?.configured);
+  $effect(() => {
+    if (section !== "modes" || !haOn) return;
+    api("GET", "/api/home-assistant", undefined, { signal })
+      .then((data) => tapScenes = (data.entities || []).filter((e) => e.entity_id.startsWith("scene.")))
+      .catch(() => {});
+  });
 
   onMount(() => () => controller.abort());
 
@@ -415,6 +451,9 @@
   {@render toggle("Перебивать голосом", "voice_barge_in", settings.voice_barge_in !== false,
     (value) => saveToggle("voice_barge_in", value, "Джарвиса можно перебить голосом", "Перебивание голосом выключено"),
     "Начните говорить во время ответа — Джарвис замолчит и выслушает. Выключите, если Gemini обрывает сам себя.")}
+  {@render toggle("Звук окончания", "end_chime", settings.end_chime === true,
+    (value) => saveToggle("end_chime", value, "Звук окончания включён", "Звук окончания выключен"),
+    "Короткий нисходящий сигнал, когда Джарвис перестал слушать после ответа.")}
   {@render toggle("Быстрый отклик", "wake_reply_enabled", settings.wake_reply_enabled !== false,
     (value) => saveToggle("wake_reply_enabled", value, "Отклик включён", "Отклик выключен"),
     "После слова активации Джарвис отвечает голосом или коротким сигналом.")}
@@ -446,6 +485,27 @@
   {/each}
 {/snippet}
 
+{#snippet voiceIdFields()}
+  {@render toggle("Узнавать по голосу", "bio_enabled", !!settings.bio_enabled,
+    (value) => saveToggle("bio_enabled", value, "Колонка узнаёт голоса", "Голоса не определяются"),
+    "Имя узнанного человека уходит выбранному ИИ в начале разговора. Dot имя не получает. Это не защита: доступ к ассистенту голос не ограничивает.")}
+  <VoiceId {settings} assistants={state.profiles || []} active={state.active || ""} {pending} {save} />
+{/snippet}
+
+{#snippet batteryFields()}
+  <div class="f">
+    <label for="battery-refresh" aria-live="polite">
+      {battery.battery_percent == null ? "Заряд недоступен" : `Уровень заряда · ${battery.battery_percent}%`}
+    </label>
+    <button id="battery-refresh" type="button" class="btn" disabled={readingBattery} onclick={readBattery}>
+      {readingBattery ? "Обновляю…" : "Обновить"}
+    </button>
+    {#if battery.charger_connected != null}
+      <small>{battery.charger_connected ? "Внешнее питание подключено" : "Работа от аккумулятора"}</small>
+    {/if}
+  </div>
+{/snippet}
+
 {#snippet diagnosticsFields()}
   {@render toggle("Защита от ложных срабатываний", "counteractivation_enabled", !!settings.counteractivation_enabled,
     (value) => saveToggle("counteractivation_enabled", value, "Защита от ложных срабатываний включена", "Защита от ложных срабатываний выключена"),
@@ -468,6 +528,12 @@
   {/if}
 {/snippet}
 
+{#snippet maintenanceFields()}
+  {@render toggle("Ночное обслуживание","maintenance",!!settings.maintenance,
+    (value)=>save("maintenance",()=>({maintenance:value}),value?"Колонка будет проверять себя раз за ночь":"Ночное обслуживание выключено"),
+    "Раз за ночь, без звука: копия настроек на самой колонке, проверка микрофона и места, запуск упавших плагинов. Итог в отчёте диагностики.")}
+{/snippet}
+
 {#snippet languageFields()}
   <div class="f">
     <label for="speaker-language">Язык общения</label>
@@ -485,6 +551,15 @@
       onchange={(value) => saveRange(musicVolumeRange, value)} />
     {#if musicVolumeRange.hint}<small>{musicVolumeRange.hint}</small>{/if}
   </div>
+  {@render toggle("Приглушать музыку Алисы при разговоре", "alice_duck", settings.alice_duck !== false,
+    (value) => saveToggle("alice_duck", value, "Музыка Алисы будет приглушаться при разговоре", "Музыка Алисы больше не приглушается"),
+    "Когда играет музыка Алисы и вы зовёте Джарвиса, громкость колонки на время разговора уменьшается. Голос Джарвиса остаётся прежним.")}
+  <div class="f" class:off={settings.alice_duck === false}>
+    <label for={"speaker-" + aliceDuckRange.key}>{aliceDuckRange.label}</label>
+    <SettingRange id={"speaker-" + aliceDuckRange.key} label={aliceDuckRange.label} min={aliceDuckRange.min} max={aliceDuckRange.max} step={aliceDuckRange.step}
+      value={settings[aliceDuckRange.key] ?? 14} format={aliceDuckRange.format} disabled={settings.alice_duck === false || pending.has(aliceDuckRange.key)}
+      onchange={(value) => saveRange(aliceDuckRange, value)} />
+  </div>
   <div class="f">
     <label for="volume-mode">Автогромкость</label>
     <select id="volume-mode" value={settings.smart_speaker_volume ? "speaker" : settings.smart_volume ? "voice" : "off"}
@@ -492,12 +567,13 @@
       <option value="off">Выключена</option><option value="voice">Только голос</option><option value="speaker">Вся колонка</option>
     </select>
   </div>
-  {#if (state.music_providers || []).length > 1}
+  {#if (state.music_providers || []).length + (!settings.standalone_no_alice ? 1 : 0) > 1 || settings.music_source === "alice"}
   <div class="f">
     <label for="music-source">Основной источник музыки</label>
-    <select id="music-source" value={settings.music_source || ""} disabled={pending.has("music_source")}
+    <select id="music-source" value={settings.standalone_no_alice && settings.music_source === "alice" ? "" : (settings.music_source || "")} disabled={pending.has("music_source")}
       onchange={e=>{const v=e.currentTarget.value; void save("music_source",()=>({music_source:v}),"Источник музыки сохранён").then(()=>musicData())}}>
       <option value="">Автоматически</option>
+      {#if !settings.standalone_no_alice}<option value="alice">Алиса (Яндекс Музыка)</option>{/if}
       {#each state.music_providers as p (p.id)}<option value={p.id}>{p.name}{p.ready ? "" : " (не подключено)"}</option>{/each}
     </select>
   </div>
@@ -529,7 +605,18 @@
 
 {#snippet modeFields()}
   {@render modeSwitch("lock_buttons","Блокировка кнопок","Кнопка микрофона и остановка сигнала остаются доступны.")}
-  {@render modeSwitch("dnd","Не беспокоить","Отключает звуки напоминаний и объявления умного дома. Таймеры и будильники прозвучат.")}
+  {#if tapScenes.length || settings.double_tap_scene}
+    <div class="f">
+      <label for="double-tap">Двойное касание «Алисы»</label>
+      <select id="double-tap" value={settings.double_tap_scene || ""} disabled={pending.has("double_tap_scene")}
+        onchange={e=>{const v=e.currentTarget.value; void save("double_tap_scene",()=>({double_tap_scene:v}),"Жест сохранён")}}>
+        <option value="">Слушать без имени</option>
+        {#each tapScenes as scene (scene.entity_id)}<option value={scene.entity_id}>{scene.attributes?.friendly_name || scene.entity_id}</option>{/each}
+        {#if settings.double_tap_scene && !tapScenes.some(s=>s.entity_id===settings.double_tap_scene)}<option value={settings.double_tap_scene}>{settings.double_tap_scene}</option>{/if}
+      </select>
+    </div>
+  {/if}
+  {@render modeSwitch("dnd","Не беспокоить","Напоминания и объявления молчат, их можно спросить: «что я пропустил». Таймеры и будильники прозвучат.")}
   {#if modes.dnd}
     <div class="f">
       <label for="dnd-from">Время</label>
@@ -572,6 +659,9 @@
   <House />
 {:else if section==="wake"}
 {@render settingSection("Активация", "Общие настройки для всех ассистентов", wakeFields)}
+{#if state.standalone?.bio_available}
+  {@render settingSection("Голоса", "Колонка узнаёт, кто говорит, и ассистент обращается по имени", voiceIdFields)}
+{/if}
 {@render settingSection("Диагностика", "Состояние микрофонов и защита от ложных срабатываний", diagnosticsFields)}
 
 {#if state.plugin_wakes?.owners?.length || state.plugin_wakes?.commands?.length}
@@ -589,13 +679,17 @@
 {:else if section==="alice"}
   {@render settingSection("Кто выполняет команды","Выберите, какие задачи Джарвис выполняет на колонке.",standaloneFields)}
 {:else if section==="system"}
+  {#if supportsBattery && battery?.present}
+    {@render settingSection("Аккумулятор", "", batteryFields)}
+  {/if}
   {@render settingSection("Местоположение","Для часов, погоды и умного дома",locationFields)}
   {@render settingSection("Язык","Распознавание и ответы",languageFields)}
   {@render settingSection("Умный дом и музыка", "", homeFields)}
+  {@render settingSection("Обслуживание", "", maintenanceFields)}
 {/if}
 
 </div>
 
 <style>
-  .device-body > :global(.schedule-section) {display:flex;flex-direction:column;gap:16px}
+  .f.off :global(.rng) {opacity:.4}
 </style>

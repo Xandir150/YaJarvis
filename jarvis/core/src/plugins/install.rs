@@ -123,6 +123,21 @@ fn inspect_archive<R: Read + std::io::Seek>(zr: &mut zip::ZipArchive<R>) -> Resu
     if matches!(m.kind.as_str(), "lua" | "rust") && !has_main {
         return Err(format!("в архиве нет {}", m.main));
     }
+    if super::icon_file(&m.icon) {
+        let (idx, _) = entries
+            .iter()
+            .find(|(_, rel)| *rel == m.icon)
+            .ok_or_else(|| format!("в архиве нет иконки {}", m.icon))?;
+        let mut svg = Vec::new();
+        zr.by_index(*idx)
+            .map_err(|e| e.to_string())?
+            .take(super::ICON_MAX as u64 + 1)
+            .read_to_end(&mut svg)
+            .map_err(|e| e.to_string())?;
+        if svg.len() > super::ICON_MAX || !super::safe_svg(&svg) {
+            return Err("Иконка плагина: простой SVG до 16 КБ, без скриптов, событий и внешних ссылок".into());
+        }
+    }
     Ok(ArchPlan { prefix, entries, manifest: m, total_hint })
 }
 
@@ -313,7 +328,12 @@ impl Host {
                 };
                 let actual = hex::encode(Sha256::digest(raw));
                 let base = official_release(&id, Some(&ver));
-                let verified = match crate::net::download(&format!("{base}/SHA256SUMS"), 64 << 10).await {
+                // Only an explicitly pinned test kit can install a bundled
+                // YouTube build before its public release checksums exist.
+                let bundled = id == "youtube" && ver == "1.1.16"
+                    && plan.manifest.kind == "rust"
+                    && option_env!("JARVIS_OFFLINE_YOUTUBE_SHA256") == Some(actual.as_str());
+                let verified = bundled || match crate::net::download(&format!("{base}/SHA256SUMS"), 64 << 10).await {
                     Ok(sums) => std::str::from_utf8(&sums)
                         .ok()
                         .and_then(|s| jarvis_station::checksum(s, &asset))

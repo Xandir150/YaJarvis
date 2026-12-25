@@ -53,6 +53,7 @@ export const ICONS = {
   puzzle: `<path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z"/>`,
   upload: `<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>`,
   download: `<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>`,
+  grid: `<path d="M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z"/>`,
   home: `<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/>`,
   bolt: `<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>`,
   heart: `<path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/>`,
@@ -72,13 +73,20 @@ export let dirty = false;     // несохранённые правки на с
 export function setDirty(v) { dirty = v; }
 
 export async function api(method, url, body, { signal } = {}) {
-  const r = await fetch(url, {
-    method,
-    headers: { "Content-Type": "application/json", "X-Jarvis": "1" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    credentials: "same-origin",
-    signal,
-  });
+  let r;
+  try {
+    r = await fetch(url, {
+      method,
+      headers: { "Content-Type": "application/json", "X-Jarvis": "1" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: "same-origin",
+      signal,
+    });
+  } catch (error) {
+    signal?.throwIfAborted();
+    // Браузер сообщает о разрыве по-английски («Failed to fetch»).
+    throw Object.assign(new Error("Нет связи с колонкой"), { offline: true, cause: error });
+  }
   let d = {};
   try { d = await r.json(); } catch { /* пусто */ }
   signal?.throwIfAborted();
@@ -365,13 +373,18 @@ export function jelly(root, o) {
   const X = Motion.S(toX(o.value ?? min), 900, 50), DX = Motion.S(X.x, 260, 18), DY = Motion.S(CY, 420, 22), DS = Motion.S(REST, 420, 22), PS = Motion.S(1, 520, 16);
   const tune = (s, k, c) => { s.k = k; s.c = Motion.reduce ? 2 * Math.sqrt(k) : c; };
   const rubber = (x, a, b, d = 18) => x < a ? a - (1 - 1 / ((a - x) * 0.55 / d + 1)) * d : x > b ? b + (1 - 1 / ((x - b) * 0.55 / d + 1)) * d : x;
-  const localX = (e) => e.clientX - root.getBoundingClientRect().left;
+  const localX = (e) => {
+    const rect = root.getBoundingClientRect();
+    W = root.clientWidth || W;
+    return (e.clientX - rect.left) * W / (rect.width || W || 1);
+  };
   let dragging = false, hover = false, lifted = false, lastSent = null;
   const sync = () => { const up = dragging || lifted; DY.t = up ? CY + RISE : CY; DS.t = up ? 1 : REST; PS.t = dragging ? 1.18 : hover ? 1.1 : 1; Motion.add(anim); };
   const value = () => snap(toV(Motion.clamp(X.t, R, W - R)));
 
   root.addEventListener("pointerdown", (e) => {
-    if (o.disabled?.()) return;
+    if (o.disabled?.() || !e.isPrimary || e.button !== 0 || !root.clientWidth) return;
+    lastSent = null;
     dragging = true; try { root.setPointerCapture(e.pointerId); } catch { /* */ }
     tune(X, 900, 50); X.t = rubber(localX(e), R, W - R); sync();
   });
@@ -380,11 +393,16 @@ export function jelly(root, o) {
     X.t = rubber(localX(e), R, W - R);
     const v = value(); if (v !== lastSent) { lastSent = v; o.onInput?.(v); }
   });
-  const end = () => {
-    if (!dragging) return;
-    dragging = false; tune(X, 300, 14); X.t = Motion.clamp(X.t, R, W - R);
-    if (o.step) X.t = toX(value());
-    sync(); o.onChange?.(value());
+  const end = (e) => {
+    if (!dragging || !e.isPrimary) return;
+    // A playback tick can replace X.t as soon as the handle is released.
+    const v = e.type === "pointercancel" ? value() : snap(toV(localX(e)));
+    dragging = false;
+    tune(X, 300, 14);
+    X.t = toX(v);
+    if (e.type === "pointercancel") o.onCancel?.();
+    else o.onChange?.(v);
+    sync();
   };
   root.addEventListener("pointerup", end); root.addEventListener("pointercancel", end);
   root.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse") { hover = true; sync(); } });

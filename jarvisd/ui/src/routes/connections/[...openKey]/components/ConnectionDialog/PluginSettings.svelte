@@ -1,4 +1,5 @@
 <script>
+  import SettingRange from "#components/SettingRange.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
   import CardActions from "./CardActions.svelte";
   import PluginCollection from "./PluginCollection.svelte";
@@ -15,6 +16,22 @@
   let item = $derived(installed || plugin);
   let guidedYandex = $derived(installed?.id === "yandex-music" && services.some((service) => service.id === "yandex-music"));
   let fields = $derived(guidedYandex ? [] : installed?.settings || []);
+  let topFields = $derived(fields.filter((field) => !field.section));
+  let sectionGroups = $derived.by(() => {
+    const groups = [];
+    const byName = new Map();
+    for (const field of fields) {
+      if (!field.section) continue;
+      let group = byName.get(field.section);
+      if (!group) {
+        group = { name: field.section, fields: [] };
+        byName.set(field.section, group);
+        groups.push(group);
+      }
+      group.fields.push(field);
+    }
+    return groups;
+  });
   let update = $derived(installed && plCatItem(installed));
   let url = $derived(installed ? installed.homepage : plugin.url);
   let metadata = $derived([
@@ -31,10 +48,38 @@
   let installing = $state(false);
   let saving = $state(false);
 
+  function isRangeField(field) {
+    if (!field) return false;
+    if (field.type === "range") return true;
+    if (field.type !== "number") return false;
+    if (field.min == null || field.max == null || field.min === "" || field.max === "") return false;
+    const min = Number(field.min);
+    const max = Number(field.max);
+    return Number.isFinite(min) && Number.isFinite(max) && max > min;
+  }
+
+  function rangeBounds(field) {
+    const min = Number.isFinite(Number(field.min)) ? Number(field.min) : 0;
+    const rawMax = Number.isFinite(Number(field.max)) ? Number(field.max) : 100;
+    const max = rawMax > min ? rawMax : min + 100;
+    const rawStep = Number(field.step);
+    const step = Number.isFinite(rawStep) && rawStep > 0 ? rawStep : 1;
+    return { min, max, step };
+  }
+
+  function rangeValue(field, value) {
+    const { min, max } = rangeBounds(field);
+    const fallback = Number.isFinite(Number(field.default)) ? Number(field.default) : min;
+    const num = value === "" || value == null ? fallback : Number(value);
+    if (!Number.isFinite(num)) return Math.min(max, Math.max(min, fallback));
+    return Math.min(max, Math.max(min, num));
+  }
+
   function initialValue(field) {
     const value = installed?.values?.[field.key];
     if (field.type === "password") return "";
     if (field.type === "bool") return Boolean(value);
+    if (isRangeField(field)) return rangeValue(field, value);
     if (field.type === "select") return field.options?.includes(value) ? value : field.options?.[0] ?? "";
     if (isCollection(field.type)) return Array.isArray(value) ? cloneJson(value) : [];
     return value ?? "";
@@ -53,7 +98,7 @@
   }
 
   function settingValue(type, value) {
-    if (type === "number") return value === "" || value == null ? null : Number(value);
+    if (type === "number" || type === "range") return value === "" || value == null ? null : Number(value);
     if (type === "password") return (value ?? "").trim();
     if (isCollection(type)) return Array.isArray(value) ? value : [];
     return value;
@@ -72,10 +117,12 @@
 
   async function save() {
     if (saving || !Object.keys(changes).length) return;
-    const values = changes;
+    const values = $state.snapshot(changes);
+    let saved = false;
     saving = true;
     try {
       await saveConnectionPlugin(installed.id, values, null, () => {
+        saved = true;
         for (const { key, type } of fields) {
           if (type === "password" && Object.hasOwn(values, key)) {
             if (settingValue(type, draft[key]) === values[key]) draft[key] = "";
@@ -83,6 +130,12 @@
           }
         }
       });
+      // Колонка могла поправить значение (например, вернуть число в границы) — показываем то, что сохранено.
+      if (saved) for (const field of fields) {
+        const { key, type } = field;
+        if (type === "password" || !Object.hasOwn(values, key)) continue;
+        if (JSON.stringify(settingValue(type, draft[key])) === JSON.stringify(values[key])) draft[key] = initialValue(field);
+      }
     } finally {
       saving = false;
     }
@@ -115,10 +168,85 @@
     <input {id} type="password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
       data-k={field.key} data-type={field.type}
       placeholder={value ? "задан — пусто, чтобы не менять" : "ключ или токен"} bind:value={draft[field.key]}>
+  {:else if isRangeField(field)}
+    {@const bounds = rangeBounds(field)}
+    <SettingRange {id} label={field.label || field.key} min={bounds.min} max={bounds.max} step={bounds.step}
+      value={rangeValue(field, draft[field.key])}
+      format={(v) => `${v}${field.unit || ""}`}
+      onchange={(next) => { draft[field.key] = next; }} />
   {:else if field.type === "number"}
     <input {id} type="number" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
   {:else}
     <input {id} type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+  {/if}
+{/snippet}
+
+{#snippet inlineField(field)}
+  {@const id = "pl-setting-" + field.key}
+  <div class="f" class:wide={field.type === "textarea" || isCollection(field.type)}>
+    <label for={id}>{field.label || field.key}</label>
+    {#if field.type === "bool"}
+      <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
+        onchange={(next) => { draft[field.key] = next; }} />
+    {:else if isCollection(field.type)}
+      <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
+        onchange={(next) => { draft[field.key] = next; }} />
+    {:else}
+      {@render fieldControl(field, id)}
+    {/if}
+    {#if field.hint}<small>{field.hint}</small>{/if}
+  </div>
+{/snippet}
+
+{#snippet dialogField(field)}
+  {@const value = installed.values?.[field.key]}
+  {@const id = "pl-setting-" + field.key}
+  {#snippet label()}
+    {field.label || field.key}
+  {/snippet}
+  {#if field.type === "bool"}
+    <div class="f">
+      <label class="sw"><input type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}><span class="tr"></span>{@render label()}</label>
+      {#if field.hint}<small class="muted">{field.hint}</small>{/if}
+    </div>
+  {:else if isCollection(field.type)}
+    <div class="f wide">
+      <label for={id}>{@render label()}</label>
+      <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
+        onchange={(next) => { draft[field.key] = next; }} />
+      {#if field.hint}<small class="muted">{field.hint}</small>{/if}
+    </div>
+  {:else}
+    <div class="f">
+      <label for={id}>{@render label()}</label>
+      {#if field.type === "select"}
+        <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+          {#each field.options || [] as option}<option>{option}</option>{/each}
+        </select>
+      {:else if field.type === "textarea"}
+        <textarea {id} rows="4" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
+      {:else if field.type === "password"}
+        <div class="row">
+          <input {id} type={shown[field.key] ? "text" : "password"} autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+            data-k={field.key} data-type={field.type}
+            placeholder={value ? `задан ${value} — оставьте пустым, чтобы не менять` : "вставьте токен или ключ"} bind:value={draft[field.key]}>
+          <button class="btn sm ghost" type="button" onclick={() => { shown[field.key] = !shown[field.key]; }}>
+            {shown[field.key] ? "Скрыть" : "Показать"}
+          </button>
+        </div>
+      {:else if isRangeField(field)}
+        {@const bounds = rangeBounds(field)}
+        <SettingRange {id} label={field.label || field.key} min={bounds.min} max={bounds.max} step={bounds.step}
+          value={rangeValue(field, draft[field.key])}
+          format={(v) => `${v}${field.unit || ""}`}
+          onchange={(next) => { draft[field.key] = next; }} />
+      {:else if field.type === "number"}
+        <input {id} type="number" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+      {:else}
+        <input {id} type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+      {/if}
+      {#if field.hint}<small class="muted">{field.hint}</small>{/if}
+    </div>
   {/if}
 {/snippet}
 
@@ -127,21 +255,18 @@
     <section class="sec">
       <div class="sec-h"><h2>Настройки</h2></div>
       <div class="sec-b">
-        {#each fields as field (field.key)}
-          {@const id = "pl-setting-" + field.key}
-          <div class="f" class:wide={field.type === "textarea" || isCollection(field.type)}>
-            <label for={id}>{field.label || field.key}</label>
-            {#if field.type === "bool"}
-              <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
-                onchange={(next) => { draft[field.key] = next; }} />
-            {:else if isCollection(field.type)}
-              <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
-                onchange={(next) => { draft[field.key] = next; }} />
-            {:else}
-              {@render fieldControl(field, id)}
-            {/if}
-            {#if field.hint}<small>{field.hint}</small>{/if}
-          </div>
+        {#each topFields as field (field.key)}
+          {@render inlineField(field)}
+        {/each}
+        {#each sectionGroups as group (group.name)}
+          <details class="plg-spoiler">
+            <summary>{group.name} ({group.fields.length})</summary>
+            <div class="sec-b plg-spoiler-body">
+              {#each group.fields as field (field.key)}
+                {@render inlineField(field)}
+              {/each}
+            </div>
+          </details>
         {/each}
         {#if Object.keys(changes).length}
           <div class="f">
@@ -183,50 +308,18 @@
   <p class="cn-about">{training !== undefined ? "Меняет фразу активации или дообучает «Джарвис» по вашим записям." : plugin.description || ""}</p>
   {#if fields.length}
     <div class="cn-body plg-form">
-      {#each fields as field (field.key)}
-        {@const value = installed.values?.[field.key]}
-        {@const id = "pl-setting-" + field.key}
-        {#snippet label()}
-          {field.label || field.key}
-        {/snippet}
-        {#if field.type === "bool"}
-          <div class="f">
-            <label class="sw"><input type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}><span class="tr"></span>{@render label()}</label>
-            {#if field.hint}<small class="muted">{field.hint}</small>{/if}
+      {#each topFields as field (field.key)}
+        {@render dialogField(field)}
+      {/each}
+      {#each sectionGroups as group (group.name)}
+        <details>
+          <summary>{group.name} ({group.fields.length})</summary>
+          <div class="inner">
+            {#each group.fields as field (field.key)}
+              {@render dialogField(field)}
+            {/each}
           </div>
-        {:else if isCollection(field.type)}
-          <div class="f wide">
-            <label for={id}>{@render label()}</label>
-            <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
-              onchange={(next) => { draft[field.key] = next; }} />
-            {#if field.hint}<small class="muted">{field.hint}</small>{/if}
-          </div>
-        {:else}
-          <div class="f">
-            <label for={id}>{@render label()}</label>
-            {#if field.type === "select"}
-              <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
-                {#each field.options || [] as option}<option>{option}</option>{/each}
-              </select>
-            {:else if field.type === "textarea"}
-              <textarea {id} rows="4" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
-            {:else if field.type === "password"}
-              <div class="row">
-                <input {id} type={shown[field.key] ? "text" : "password"} autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
-                  data-k={field.key} data-type={field.type}
-                  placeholder={value ? `задан ${value} — оставьте пустым, чтобы не менять` : "вставьте токен или ключ"} bind:value={draft[field.key]}>
-                <button class="btn sm ghost" type="button" onclick={() => { shown[field.key] = !shown[field.key]; }}>
-                  {shown[field.key] ? "Скрыть" : "Показать"}
-                </button>
-              </div>
-            {:else if field.type === "number"}
-              <input {id} type="number" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
-            {:else}
-              <input {id} type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
-            {/if}
-            {#if field.hint}<small class="muted">{field.hint}</small>{/if}
-          </div>
-        {/if}
+        </details>
       {/each}
     </div>
     <div class="row"><span class="spacer"></span><button class="btn primary save" type="button"
@@ -269,3 +362,24 @@
     </div>
   </div>
 {/if}
+
+<style>
+  :global(#view.settings-list) .sec-b > details.plg-spoiler {
+    padding-block: 0;
+  }
+  details.plg-spoiler > summary {
+    width: 100%;
+    padding-block: 13px;
+    font-size: 14px;
+    font-weight: 520;
+    color: var(--fg);
+  }
+  details.plg-spoiler[open] > summary {
+    margin-bottom: 0;
+  }
+  .plg-spoiler-body {
+    border-top: var(--pref-line, 1px solid var(--line));
+    max-width: none;
+    padding: 0;
+  }
+</style>

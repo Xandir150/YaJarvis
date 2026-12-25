@@ -147,6 +147,21 @@ fn all_items_json(app: &App, now_z: &jiff::Zoned) -> Vec<Value> {
         .collect()
 }
 
+/// Отложенные действия для того же списка «Расписание».
+fn delayed_json(now_z: &jiff::Zoned) -> Vec<Value> {
+    let now_u = now_z.timestamp().as_second();
+    let Some(store) = crate::delayed::get() else { return vec![] };
+    store.list().iter().map(|a| {
+        let at = jiff::Timestamp::from_second(a.fire_at).ok().map(|t| t.to_zoned(now_z.time_zone().clone()));
+        json!({
+            "id": a.id, "kind": "action", "label": a.label(), "enabled": true,
+            "time": at.as_ref().map(|z| format!("{:02}:{:02}", z.hour(), z.minute())),
+            "date": at.map(|z| z.date().to_string()),
+            "remaining_s": (a.fire_at - now_u).max(0),
+        })
+    }).collect()
+}
+
 pub async fn timers_list(State(app): State<App>) -> Json<Value> {
     let now_z = app.store.with(|s| s.now());
     let now_u = now_z.timestamp().as_second();
@@ -157,6 +172,7 @@ pub async fn timers_list(State(app): State<App>) -> Json<Value> {
     Json(json!({
         "ringing": ringing,
         "items": all_items_json(&app, &now_z),
+        "delayed": delayed_json(&now_z),
         "default_sound": default_alarm_sound_json(&app),
         "stream_providers": stream_providers_json(&app),
         "now": now_u,
@@ -438,6 +454,13 @@ pub async fn timers_update(
 
 pub async fn timers_delete(State(app): State<App>, Path(id): Path<String>) -> Response {
     app.engine.stop_alarm_preview();
+    if let Some(store) = crate::delayed::get() {
+        match store.remove(std::slice::from_ref(&id)) {
+            Ok(gone) if !gone.is_empty() => return ok(),
+            Ok(_) => {}
+            Err(e) => return bad(e),
+        }
+    }
     match app.timers.remove(&id) {
         Ok(true) => {
             let _ = crate::sounds::delete_alarm_sound_for(&app.data_dir, Some(&id));
@@ -1049,26 +1072,16 @@ pub async fn bio_list(State(app): State<App>) -> Json<Value> {
 pub async fn bio_enroll(State(app): State<App>, Json(v): Json<Value>) -> Response {
     let name = v["name"].as_str().unwrap_or("").trim().to_string();
     let profile_id = v["profile_id"].as_str().unwrap_or("").trim().to_string();
+    let replace = v["replace"].as_str().map(str::to_owned);
     if name.is_empty() {
         return bad("Введите имя");
     }
-    if !app.bio.available() {
-        return bad("Модуль биометрии jarvis-bio недоступен на этой системе");
+    if let Err(e) = app.bio.can_enroll(&name, replace.as_deref()) {
+        return bad(e);
     }
     let res = tokio::task::spawn_blocking(move || {
-        let (sub_id, rx) = app.engine.mic.subscribe(300);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut pcm: Vec<i16> = Vec::with_capacity(48000);
-        while pcm.len() < 40000 && Instant::now() < deadline {
-            if let Ok(frame) = rx.recv_timeout(Duration::from_millis(200)) {
-                pcm.extend_from_slice(&frame);
-            }
-        }
-        app.engine.mic.unsubscribe(sub_id);
-        let Some(analysis) = app.bio.analyze(&pcm) else {
-            return Err("Не удалось снять голосовой слепок — говорите 2–3 секунды во время записи".into());
-        };
-        app.bio.enroll(&name, &profile_id, analysis.emb)
+        let analysis = app.engine.capture_voice()?;
+        app.bio.enroll(&name, &profile_id, analysis.emb, replace.as_deref())
     })
     .await;
     match res {
@@ -1078,11 +1091,35 @@ pub async fn bio_enroll(State(app): State<App>, Json(v): Json<Value>) -> Respons
     }
 }
 
+/// Кого узнаёт колонка с порогом ассистента. Запись не сохраняется.
+pub async fn bio_check(State(app): State<App>, Json(v): Json<Value>) -> Response {
+    let threshold = app.store.with(|s| crate::bio::profile_threshold(s, v["profile_id"].as_str().unwrap_or(&s.active)));
+    if !app.bio.has_prints() {
+        return bad("Сначала запишите образец голоса");
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        let analysis = app.engine.capture_voice()?;
+        app.bio.check(&analysis.emb, threshold)
+    })
+    .await;
+    match res {
+        Ok(Ok(view)) => reply(StatusCode::OK, json!({"ok": true, "result": view})),
+        Ok(Err(e)) => bad(e),
+        Err(e) => bad(e.to_string()),
+    }
+}
+
 pub async fn bio_delete(State(app): State<App>, Path(id): Path<String>) -> Response {
-    if app.bio.remove(&id) {
-        ok()
-    } else {
-        bad("Слепок не найден")
+    match app.bio.remove(&id) {
+        Ok(()) => ok(),
+        Err(e) => bad(e),
+    }
+}
+
+pub async fn bio_sample_delete(State(app): State<App>, Path((id, sample)): Path<(String, String)>) -> Response {
+    match app.bio.remove_sample(&id, &sample) {
+        Ok(()) => ok(),
+        Err(e) => bad(e),
     }
 }
 

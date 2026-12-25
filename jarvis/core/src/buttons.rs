@@ -511,14 +511,74 @@ pub fn mute_after_press(hardware: Option<bool>, current: bool) -> bool {
     hardware.unwrap_or(!current)
 }
 
-/// Сохраняет программное состояние отключения микрофона на колонках без фиксируемого тумблера.
+/// On Midi the kernel can reset SW_MUTE_DEVICE to zero on a cold boot.
+/// A saved denial wins until a real switch transition or explicit unmute.
+pub fn boot_muted(model: &str, hardware: Option<bool>, saved: bool) -> bool {
+    hardware.unwrap_or(saved) || (saved && matches!(model, "midi" | "mini1" | "mini2"))
+}
+
 pub fn persist_mic_muted(data_dir: &std::path::Path, hardware: Option<bool>, muted: bool) {
-    if hardware.is_none() {
+    let model = crate::hardware::station_model().id;
+    if hardware.is_none() || matches!(model, "midi" | "mini1" | "mini2") {
+        // An explicit switch or API command supersedes any automatic cut.
+        let _ = std::fs::remove_file(data_dir.join("mic-adc-cut"));
         let value = if muted { b"1" } else { b"0" };
         if let Err(e) = crate::settings::write_atomic(&data_dir.join("mic-muted"), value, 0o600) {
             log::warn!("Не удалось сохранить состояние микрофона: {e}");
         }
     }
+}
+
+#[test]
+fn reset_switch_does_not_override_privacy_on_boot() {
+    for id in ["midi", "mini1", "mini2"] {
+        assert!(boot_muted(id, Some(false), true));
+        assert!(boot_muted(id, Some(true), false));
+        assert!(!boot_muted(id, Some(false), false));
+    }
+    assert!(!boot_muted("lite", Some(false), true));
+}
+
+/// Some Mini boards cut ADC data electrically with no evdev transition.
+/// Require a real loss of *all* raw channels, not a low volume or the VQE
+/// output. A saved mute must never clear just because the board restarted.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+pub struct CaptureLatch {
+    flat: bool,
+    live: u8,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl CaptureLatch {
+    pub fn restore_cut(&mut self) { self.flat = true; }
+    pub fn observe(&mut self, flat_ms: u64, muted: bool) -> Option<bool> {
+        if flat_ms >= 250 {
+            self.live = 0;
+            if muted { return None; }
+            self.flat = true;
+            return Some(true);
+        }
+        if !self.flat || flat_ms != 0 { self.live = 0; return None; }
+        self.live += 1;
+        if self.live < 2 { return None; }
+        self.flat = false;
+        muted.then_some(false)
+    }
+}
+
+#[test]
+fn hardware_cut_needs_a_full_off_on_transition() {
+    let mut latch = CaptureLatch::default();
+    assert_eq!(latch.observe(0, true), None);
+    assert_eq!(latch.observe(6000, true), None);
+    assert_eq!(latch.observe(0, true), None);
+    assert_eq!(latch.observe(0, true), None);
+    assert_eq!(latch.observe(160, false), None);
+    assert_eq!(latch.observe(272, false), Some(true));
+    assert_eq!(latch.observe(5000, true), None);
+    assert_eq!(latch.observe(0, true), None);
+    assert_eq!(latch.observe(0, true), Some(false));
 }
 
 /// Следить за аппаратными кнопками (сброс пароля, громкость, mute, play/pause, Bluetooth-пейринг >= 2 с).
@@ -576,8 +636,10 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
         let rc = unsafe { libc::ioctl(owned.as_raw_fd(), req as _, bits.as_mut_ptr()) };
         let switch = MicLatch::detect(fd, &d);
         if let Some(muted) = switch.and_then(|latch| latch.read(fd)) {
-            // Close the gap between startup and registering the input listener.
-            on_action(ButtonAction::MicSwitch(muted));
+            // The initial zero on resettable boards is not a button press.
+            if muted || !matches!(crate::hardware::station_model().id, "midi" | "mini1" | "mini2") {
+                on_action(ButtonAction::MicSwitch(muted));
+            }
         }
         if rc < 0 || switch.is_some()
             || has_bit(&bits, KEY_VOLUME_DOWN)
@@ -756,6 +818,9 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
 }
 
 #[cfg(not(target_os = "linux"))]
+static SEEN_KEYS: std::sync::Mutex<std::collections::BTreeSet<u16>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(not(target_os = "linux"))]
 /// События EV_KEY (value 0/1/2) из одного /dev/input/eventN.
 fn read_keys(path: &std::path::Path, out: SyncSender<(u16, i32)>) {
     let Ok(mut f) = std::fs::File::open(path) else { return };
@@ -775,11 +840,14 @@ fn read_keys(path: &std::path::Path, out: SyncSender<(u16, i32)>) {
             let ev = &ev[size - 8..];
             let (typ, code) = (u16::from_le_bytes([ev[0], ev[1]]), u16::from_le_bytes([ev[2], ev[3]]));
             let val = i32::from_le_bytes([ev[4], ev[5], ev[6], ev[7]]);
-            if typ == 1
-                && matches!(val, 0 | 1 | 2)
-                && matches!(code, KEY_MUTE | KEY_VOLUME_DOWN | KEY_VOLUME_UP | KEY_PLAYPAUSE | KEY_MICMUTE | KEY_ACTION)
-            {
+            if typ != 1 || !matches!(val, 0 | 1 | 2) {
+                continue;
+            }
+            if matches!(code, KEY_MUTE | KEY_VOLUME_DOWN | KEY_VOLUME_UP | KEY_PLAYPAUSE | KEY_MICMUTE | KEY_ACTION) {
                 let _ = out.try_send((code, val));
+            } else if val == 1 && SEEN_KEYS.lock().unwrap().insert(code) {
+                // чтобы по журналу было видно, какие ещё жесты отдаёт эта колонка
+                log::info!("кнопки: {}: незнакомая клавиша {code}", path.display());
             }
         }
     }

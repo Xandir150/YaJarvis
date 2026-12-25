@@ -6,7 +6,7 @@
   import { usesOpenAiModel } from "../profileDraft.js";
   import { brainOptions, modelKind } from "./options.js";
 
-  const effortLabels = { none: "не думать", low: "немного", medium: "средне", high: "долго" };
+  const effortLabels = { none: "не думать", low: "немного", medium: "средне", high: "долго", xhigh: "очень долго", max: "максимум" };
   const llmPlaceholders = { gemini: "gemini-3.8-flash", grok: "grok-4-1-fast-non-reasoning" };
   const defaultAgentPresets = [
     { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash (Interactions)", description: "Агент с серверной памятью (работает на бесплатных ключах; при лимите поиска отвечает без поиска)" },
@@ -18,17 +18,20 @@
   let draft = $state(defaults);
   let idle = $state(original.idle_s);
   let sttSilence = $state(original.stt_silence_s || 0.7);
-  let effort = $state(availableEffort(defaults.backend, original.effort));
+  let requestedEffort = $state(original.effort);
   let geminiAgents = $state.raw(defaultAgentPresets);
   let geminiAgentsLoaded = false;
   let classic = $derived(profile.engine === "classic");
+  let subscription = $derived(profile.engine === "chatgpt" || (classic && profile.llm_engine === "chatgpt"));
   let dotEnabled = $derived(profile.engine === "chatgpt" && profile.chatgpt_dot);
   let usesGemini = $derived(profile.engine === "gemini" || (classic && profile.llm_engine === "gemini"));
   let agentEnabled = $derived(usesGemini && Boolean(profile.gemini_agent));
   let openAiModel = $derived(profile.engine === "openai" || profile.engine === "chatgpt" || (classic && usesOpenAiModel(profile.llm_engine)));
   let sttKind = $derived(modelKind(profile.stt_engine));
   let ttsKind = $derived(modelKind(profile.tts_engine));
-  let efforts = $derived(effortsFor(draft.backend));
+  let modelEfforts = $derived(S.model_efforts?.[draft.backend] || S.efforts || []);
+  let efforts = $derived(subscription ? modelEfforts.filter(key => key !== "none") : modelEfforts);
+  let effort = $derived(efforts.includes(requestedEffort) ? requestedEffort : efforts.includes("low") ? "low" : efforts[0] || "low");
   let geminiPoolById = $derived(
     Object.fromEntries((S.gemini_pool?.models || []).map((m) => [m.id, m]))
   );
@@ -45,19 +48,9 @@
       .catch(() => {});
   });
 
-  function effortsFor(model) {
-    return S.model_efforts?.[model] || S.efforts || [];
-  }
-
-  function availableEffort(model, current) {
-    const allowed = effortsFor(model);
-    if (allowed.includes(current)) return current;
-    return allowed.includes("low") ? "low" : allowed[0] || "low";
-  }
-
   function changeBackend(value) {
     draft.backend = value;
-    effort = availableEffort(value, effort);
+    requestedEffort = effort;
     onchange();
   }
 
@@ -84,7 +77,7 @@
     const geminiModels = draft.geminiModels?.length ? [...draft.geminiModels] : (draft.gemini ? [draft.gemini] : []);
     return {
       backend: draft.backend, stt: draft.stt[sttKind].trim(), tts: draft.tts[ttsKind].trim(), customLlm: draft.customLlm.trim(),
-      live: profile.engine === "gemini" ? (geminiModels[0] || "") : profile.engine === "eleven_realtime" ? draft.realtime : "",
+      live: profile.engine === "gemini" ? (geminiModels[0] || "") : profile.engine === "eleven_realtime" ? draft.realtime : profile.engine === "openai" ? draft.live : "",
       geminiModels,
       idle: Number(idle), sttSilence: Number(sttSilence), effort,
     };
@@ -152,6 +145,8 @@
             oninput={event => onedit({ chatgpt_dot_id: event.currentTarget.value.trim() })} />
           <small class="meta">Голос и инструкции звонка задаются в Dot. Если он недоступен, звонок завершится. Для местных команд и откликов используется голос из профиля.</small>
         </div>
+      {:else}
+        <p class="note">GPT-Live ведёт разговор и распознаёт речь. Текстовая модель и настройка «Сколько думать» относятся к переписке и поручениям, например к поиску музыки.</p>
       {/if}
     {/if}
 
@@ -185,6 +180,14 @@
         <select id="p-eleven-rtmodel" bind:value={draft.realtime} onchange={onchange}>
           {@render options(models.realtime)}
         </select>
+      </div>
+    {:else if engineReady && profile.engine === "openai"}
+      <div class="f">
+        <label for="p-live-model">Разговорная модель</label>
+        <select id="p-live-model" bind:value={draft.live} onchange={onchange}>
+          {@render options(models.live)}
+        </select>
+        <small class="meta">Ведёт разговор голосом. Поиск, музыку и поручения выполняет текстовая модель ниже.</small>
       </div>
     {:else if engineReady && profile.engine === "gemini"}
       <div class="f wide">
@@ -254,12 +257,14 @@
       <div class="f">
         <label for="p-effort">Сколько думать {@html tip("Доступные уровни зависят от выбранной текстовой модели: не все модели поддерживают «не думать». Немного — быстрее, средне и долго — для сложных вопросов.")}</label>
         <SettingSelect id="p-effort" label="Сколько думать" value={effort} options={efforts.map(key => [key, effortLabels[key] || key])}
-          onchange={(next) => { effort = next; onchange(); }} />
+          onchange={(next) => { requestedEffort = next; onchange(); }} />
       </div>
-      <div class="f">
-        <label for="p-priority">Приоритет {@html tip("Запросы обрабатываются в быстрой очереди OpenAI: ответ быстрее, но стоит дороже.")}</label>
-        <SettingSelect label="Приоритет" id="p-priority" value={profile.priority} onchange={(next) => onedit({ priority: next })} />
-      </div>
+      {#if !subscription}
+        <div class="f">
+          <label for="p-priority">Приоритет {@html tip("Запросы обрабатываются в быстрой очереди OpenAI: ответ быстрее, но стоит дороже.")}</label>
+          <SettingSelect label="Приоритет" id="p-priority" value={profile.priority} onchange={(next) => onedit({ priority: next })} />
+        </div>
+      {/if}
     {/if}
     {#if engineReady && !classic && providers.text.length}
       <div class="f">

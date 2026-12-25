@@ -1,6 +1,6 @@
 //! Общие настройки панели. Учётные записи и протоколы подключений остаются у модулей.
 use super::{App, bad, ok, reply};
-use crate::settings::{MAX_TRAIN_LIMIT_MB, MIC_BOOST_DB, MIC_GAIN_DB, Profile, Prompt, Settings};
+use crate::settings::{ALICE_DUCK_DB, MAX_TRAIN_LIMIT_MB, MIC_BOOST_DB, MIC_GAIN_DB, Profile, Prompt, Settings};
 use axum::{
     Json,
     extract::{Query, State},
@@ -43,6 +43,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "wake_enabled",
         "wake_interrupt",
         "voice_barge_in",
+        "end_chime",
         "wake_reply_enabled",
         "wake_reply_instant",
         "wake_reply_sound",
@@ -63,10 +64,14 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "timezone",
         "volume",
         "music_volume",
+        "alice_duck",
+        "alice_duck_db",
         "lan_only",
         "home_via",
         "home_use",
         "speaker_room",
+        "double_tap_scene",
+        "alarm_prep",
         "local_domain",
         "dev_mode",
         "language",
@@ -80,9 +85,12 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "standalone_no_alice",
         "native_timers",
         "alarm_button_only",
+        "alarm_repeat",
+        "maintenance",
         "music_source",
         "offline_home_commands",
         "bio_enabled",
+        "bio_thresholds",
         "counteractivation_enabled",
         "gemini_voice_likes",
         "bt_name",
@@ -108,6 +116,17 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 .as_bool()
                 .ok_or_else(|| invalid("radio должен быть true/false"))?)
             .into();
+        } else if k == "bio_thresholds" {
+            let map = v.as_object().ok_or_else(|| invalid("Ожидались пороги голоса по ассистентам"))?;
+            for (id, value) in map {
+                if !s.profiles.iter().any(|p| &p.id == id) {
+                    return Err(invalid("Ассистент не найден"));
+                }
+                if !value.as_f64().is_some_and(|x| (66.0..=100.0).contains(&x)) {
+                    return Err(invalid("Порог голоса — от 66 до 100"));
+                }
+                out[k][id] = value.clone();
+            }
         } else if ["vpn", "home_use"].contains(&k.as_str()) {
             let map = v
                 .as_object()
@@ -140,7 +159,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         } else if k == "led" {
             let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект led"))?;
             let mut updated = false;
-            for key in ["enabled", "music", "eyes", "moods", "auto_brightness"] {
+            for key in ["enabled", "music", "eyes", "moods", "auto_brightness", "alice_animations"] {
                 if let Some(value) = obj.get(key) {
                     let enabled = value.as_bool().ok_or_else(|| invalid(format!("led.{key} должен быть true/false")))?;
                     out[k][key] = enabled.into();
@@ -148,8 +167,8 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 }
             }
             if let Some(value) = obj.get("eye_style") {
-                let value = value.as_str().filter(|v| ["small", "big"].contains(v))
-                    .ok_or_else(|| invalid("Глаза — small или big"))?;
+                let value = value.as_str().filter(|v| crate::settings::EYE_STYLES.contains(v))
+                    .ok_or_else(|| invalid("Глаза — small, big или wave"))?;
                 out[k]["eye_style"] = value.into();
                 updated = true;
             }
@@ -231,6 +250,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     next.follow_up_s = next.follow_up_s.clamp(0.0, 30.0);
     next.volume = next.volume.clamp(0, 100);
     next.music_volume = next.music_volume.clamp(10, 100);
+    next.alice_duck_db = next.alice_duck_db.clamp(ALICE_DUCK_DB.0, ALICE_DUCK_DB.1);
     next.room_eq = next.room_eq.map(|v|v.clamp(-6,0));
     next.music_eq = next.music_eq.map(|d| d.clamp(-12, 12));
     next.train_limit_mb = next.train_limit_mb.clamp(1, MAX_TRAIN_LIMIT_MB);
@@ -255,6 +275,20 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     next.gemini_voice_likes = likes;
     next.city = next.city.trim().into();
     next.speaker_room = next.speaker_room.trim().into();
+    next.alarm_prep.minutes = next.alarm_prep.minutes.clamp(1, 60);
+    if next.alarm_prep.devices.len() > 32 || !next.alarm_prep.devices.iter().all(|id| {
+        id.len() <= 255 && matches!(id.split_once('.'), Some(("light" | "switch" | "input_boolean" | "cover", name))
+            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    }) {
+        return Err(invalid("Перед будильником можно выбрать только свет и шторы"));
+    }
+    let scene = &next.double_tap_scene;
+    if !scene.is_empty()
+        && !(scene.len() <= 255 && scene.starts_with("scene.")
+            && scene.bytes().all(|b| b.is_ascii_alphanumeric() || b"._".contains(&b)))
+    {
+        return Err(invalid("Выберите сцену"));
+    }
     next.local_domain = crate::mdns::sanitize_label(&next.local_domain).map_err(invalid)?;
     for time in [&next.night.from, &next.night.to] {
         if !time.is_empty() && crate::settings::hhmm(time).is_none() {
@@ -360,6 +394,9 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
         }
     }
     p.engine = p.engine.trim().into();
+    if !crate::plugin_voice::RESERVED.contains(&p.engine.as_str()) && !crate::plugins::valid_id(&p.engine) {
+        return bad("Неверный голосовой движок");
+    }
     p.stt_engine = p.stt_engine.trim().into();
     p.llm_engine = p.llm_engine.trim().into();
     p.tts_engine = p.tts_engine.trim().into();
@@ -592,6 +629,29 @@ mod tests {
     }
 
     #[test]
+    fn double_tap_takes_only_a_scene() {
+        let mut s = Settings::default();
+        assert!(s.double_tap_scene.is_empty(), "по умолчанию выключено");
+        patch_settings(&mut s, &json!({"double_tap_scene": "scene.evening"})).unwrap();
+        for bad in ["script.open_gate", "lock.front", "scene.a b"] {
+            assert!(patch_settings(&mut s, &json!({"double_tap_scene": bad})).is_err(), "{bad}");
+        }
+        assert_eq!(s.double_tap_scene, "scene.evening");
+    }
+
+    #[test]
+    fn alarm_prep_takes_only_lights_and_covers() {
+        let mut s = Settings::default();
+        assert!(s.alarm_prep.devices.is_empty() && !s.alarm_prep.summary, "по умолчанию выключено");
+        patch_settings(&mut s, &json!({"alarm_prep": {"minutes": 200, "devices": ["light.bed", "cover.blind"], "summary": true}})).unwrap();
+        assert_eq!(s.alarm_prep.minutes, 60);
+        for bad in ["lock.front", "scene.evening", "light."] {
+            assert!(patch_settings(&mut s, &json!({"alarm_prep": {"devices": [bad]}})).is_err(), "{bad}");
+        }
+        assert_eq!(s.alarm_prep.devices, ["light.bed", "cover.blind"]);
+    }
+
+    #[test]
     fn patch_accepts_wake_reply_sound_and_instant_switch() {
         let mut s = Settings::default();
         assert_eq!(s.wake_reply_sound, "voice");
@@ -626,12 +686,14 @@ mod tests {
         s.vpn.insert("chatgpt".into(), true);
         patch_settings(
             &mut s,
-            &json!({"vpn":{"youtube":true},"volume":300,"music_volume":5,"radio":false,"wake_reply_enabled":false,"train_voice_review":true}),
+            &json!({"vpn":{"youtube":true},"volume":300,"music_volume":5,"alice_duck":false,"alice_duck_db":99,"radio":false,"wake_reply_enabled":false,"train_voice_review":true}),
         )
         .unwrap();
         assert_eq!(s.password_hash, "secret");
         assert_eq!(s.volume, 100);
         assert_eq!(s.music_volume, 10);
+        assert!(!s.alice_duck);
+        assert_eq!(s.alice_duck_db, 30);
         assert_eq!(s.train_limit_mb, 100);
         assert!(s.radio_off);
         assert!(!s.wake_reply_enabled);

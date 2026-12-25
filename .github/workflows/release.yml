@@ -18,7 +18,7 @@ jobs:
       - run: npm ci
       - run: npm run build:panel
       - run: rustup update stable
-      - run: rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf aarch64-linux-android
+      - run: rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf armv7-unknown-linux-gnueabihf aarch64-linux-android
       - run: sudo apt-get install -y libclang-dev
       - uses: mlugg/setup-zig@v2
         with:
@@ -105,7 +105,7 @@ jobs:
         run: |
           (cd build/release && sha256sum JarvisSetup-* >> SHA256SUMS)
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" build/release/* --verify-tag --title "YaJarvis $GITHUB_REF_NAME" --notes-file "docs/releases/${GITHUB_REF_NAME#v}.md"
+            gh release create "$GITHUB_REF_NAME" build/release/* --verify-tag --title "YaJarvis ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/${GITHUB_REF_NAME#v}.md"
           fi
           sh scripts/counter-assets.sh "${GITHUB_REF_NAME#v}"
           gh workflow run stats.yml --ref main || true

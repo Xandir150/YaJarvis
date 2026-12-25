@@ -43,6 +43,7 @@ static void (*sp_submit)(P, const void *, size_t, P *);
 static int (*sp_next)(P, P *);
 static const char *(*sp_phrase)(P, P *);
 static void (*sp_reset_timings)(P, P *);
+static void (*sp_destroy)(P);
 static const char *(*err_msg)(P);
 static void (*err_free)(P);
 
@@ -50,6 +51,28 @@ static int failed(const char *what, P err) {
     if (!err) return 0;
     const char *m = err_msg ? err_msg(err) : NULL;
     fprintf(stderr, "spotcmd: %s: %s\n", what, m ? m : "?");
+    if (err_free) err_free(err);
+    return 1;
+}
+
+/* Ошибка открытия модели: путь и имена файлов в папке — по ним видно устройство модели
+ * на незнакомой прошивке (обычная flags.txt или составная multiflags.txt из частей). */
+static int failed_model(const char *model, P err) {
+    if (!err) return 0;
+    const char *m = err_msg ? err_msg(err) : NULL;
+    fprintf(stderr, "spotcmd: модель %s: %s; файлы:", model, m && *m ? m : "(библиотека не дала текст ошибки)");
+    DIR *d = opendir(model);
+    int shown = 0;
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) && shown < 12) {
+            if (e->d_name[0] == '.') continue;
+            fprintf(stderr, " %s", e->d_name);
+            shown++;
+        }
+        closedir(d);
+    }
+    fprintf(stderr, shown ? "\n" : " (нет)\n");
     if (err_free) err_free(err);
     return 1;
 }
@@ -202,6 +225,8 @@ static const char *find_updated_model(char *out, size_t out_sz) {
                         char probe[1024];
                         snprintf(probe, sizeof(probe), "%s/flags.txt", out);
                         if (access(probe, R_OK) == 0) return out;
+                        snprintf(probe, sizeof(probe), "%s/multiflags.txt", out);
+                        if (access(probe, R_OK) == 0) return out;
                     }
                 }
             }
@@ -243,15 +268,22 @@ int main(int argc, char **argv) {
     *(void **)&err_msg = dlsym(lib, "spotter_error_get_message");
     *(void **)&err_free = dlsym(lib, "spotter_error_free");
     *(void **)&sp_reset_timings = dlsym(lib, "spotter_reset_timings");
+    /* Ограничиваем обход утечки конкретной библиотекой, независимо от каталога прошивки. */
+    const char *base = strrchr(used, '/');
+    if (strcmp(base ? base + 1 : used, "libyandex_spotter.so") == 0)
+        *(void **)&sp_destroy = dlsym(lib, "spotter_destroy");
 
     P err = NULL;
     P conf = conf_read(model, &err);
-    if ((failed("модель", err) || !conf) && argc <= 1 && strcmp(model, MODEL) != 0) {
+    int bad = failed_model(model, err) || !conf;
+    if (bad && argc <= 1 && strcmp(model, MODEL) != 0) {
         model = MODEL;
         err = NULL;
         conf = conf_read(model, &err);
+        bad = failed_model(model, err) || !conf;
     }
-    if (failed("модель", err) || !conf) return 3;
+    /* Код 3 — модель не подошла библиотеке: ядро попробует следующую. */
+    if (bad) return 3;
     err = NULL;
     int rate = conf_rate(conf, &err);
     failed("частота", err);
@@ -285,6 +317,11 @@ int main(int argc, char **argv) {
     char last_ph[8][32] = {{0}};
     long long last_t[8] = {0};
     long long prev_in = 0;
+    /* На Миди libyandex_spotter удерживает около 45 МиБ за час даже на тишине.
+     * Ограничиваем время жизни детектора по объёму звука на канал. Ждём паузу
+     * в основном канале, но не дольше 30 с при постоянном фоновом шуме. */
+    const size_t renew_after = 16000 * 300, max_wait = 16000 * 30;
+    size_t samples = 0, quiet = 0;
     for (;;) {
         size_t got = fread(in, sizeof(short) * in_ch, 160, stdin);
         if (got == 0) break;
@@ -323,6 +360,25 @@ int main(int argc, char **argv) {
             }
             last_t[slot] = t;
             printf("HIT %s\n", name);
+        }
+        if (sp_destroy && (samples += got) >= renew_after) {
+            for (size_t i = 0; i < got; i++)
+                quiet = abs(in[i * in_ch]) < 256 ? quiet + 1 : 0;
+            if (quiet < 16000 / 2 && samples < renew_after + max_wait) continue;
+
+            /* Сначала создаём замену. При ошибке продолжаем на старом
+             * детекторе и повторяем через 30 с. Дедупликация фраз сохраняется. */
+            err = NULL;
+            P next = sp_create(conf, 16000, n, types, false, &err);
+            quiet = 0;
+            if (failed("обновление", err) || !next) {
+                if (next) sp_destroy(next);
+                samples = renew_after - max_wait;
+                continue;
+            }
+            sp_destroy(sp);
+            sp = next;
+            samples = 0;
         }
     }
     return 0;

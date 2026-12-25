@@ -1,6 +1,7 @@
 <script>
   import { onMount } from "svelte";
   import { api, plural, toast } from "#helpers/core.js";
+  import { trackDraft } from "#helpers/drafts.js";
   import {
     LIGHT_PRESETS,
     ago,
@@ -46,6 +47,7 @@
   } = $props();
 
   let automations = $derived(scenarioCatalog?.automations || []);
+  let editable = $derived(scenarioCatalog !== null && scenarioCatalog.editable !== false);
   let haRooms = $derived(scenarioCatalog?.rooms || []);
   let autosLoaded = $derived(scenarioCatalog !== null);
   let vosk = $state.raw(null);
@@ -64,6 +66,10 @@
   let sceneName = $state("");
   let sceneFilter = $state("");
   let selected = $state({});
+  let builder = $state(null);
+  onMount(() => trackDraft(() => Boolean(sceneName.trim()) || Object.keys(selected).length > 0, (url) => url.pathname === "/home-assistant"));
+  // Конструктор правила при переключении уничтожается: сначала спрашиваем про несохранённое.
+  const leaveRule = () => creator !== "rule" || !builder || builder.canClose();
   let sceneBusy = $state(false);
   let sceneError = $state("");
 
@@ -106,10 +112,14 @@
       + manualEntities.filter((e) => e.excluded).length,
   );
 
+  $effect(() => {
+    if (showHidden && hiddenCount === 0) showHidden = false;
+  });
+
   let visibleAutomations = $derived.by(() => {
     const q = query.trim().toLowerCase();
     return mergedAutomations
-      .filter((a) => showHidden || !a.excluded)
+      .filter((a) => Boolean(a.excluded) === showHidden)
       .filter((a) => {
         if (filter === "manual") return false;
         if (filter === "voice" && !a.isVoice) return false;
@@ -133,14 +143,14 @@
     if (filter === "voice" || filter === "auto") return [];
     const q = query.trim().toLowerCase();
     return manualEntities
-      .filter((e) => showHidden || !e.excluded)
+      .filter((e) => Boolean(e.excluded) === showHidden)
       .filter((e) => !q || e.name.toLowerCase().includes(q) || (e.area || "").toLowerCase().includes(q))
       .sort((a, b) => a.name.localeCompare(b.name, "ru"));
   });
 
   let counts = $derived.by(() => {
-    const visAutos = mergedAutomations.filter((a) => showHidden || !a.excluded);
-    const visManual = manualEntities.filter((e) => showHidden || !e.excluded);
+    const visAutos = mergedAutomations.filter((a) => Boolean(a.excluded) === showHidden);
+    const visManual = manualEntities.filter((e) => Boolean(e.excluded) === showHidden);
     const voice = visAutos.filter((a) => a.isVoice).length;
     const auto = visAutos.length - voice;
     return {
@@ -161,12 +171,14 @@
   let pickedCount = $derived(Object.keys(selected).length);
 
   function openNewRule() {
+    if (!leaveRule()) return;
     const wasEditing = Boolean(editingRule);
     editingRule = null;
     creator = creator === "rule" && !wasEditing ? null : "rule";
   }
 
   function openEditRule(a) {
+    if (!(creator === "rule" && editingRule?.id === a.id) && !leaveRule()) return;
     editingRule = a;
     creator = "rule";
     window.scrollTo?.({ top: 0, behavior: "smooth" });
@@ -297,10 +309,11 @@
       const res = await api("POST", "/api/say", {
         text: "Создай в Home Assistant сценарий: " + text,
         speak: false,
+        wait: true,
       });
-      aiNote = res?.reply || res?.text || res?.message || "Готово";
+      // Что получилось, говорит сам ассистент: отказ не выдаём за успех.
+      aiNote = res?.reply || "Ассистент ничего не ответил. Проверьте список сценариев.";
       aiPrompt = "";
-      toast("Сценарий создан");
       await oncreated?.();
     } catch (err) {
       aiError = err.message;
@@ -312,25 +325,29 @@
 </script>
 
 <section class="hero-bar">
-  <div class="cta-group">
-    <button type="button" class="btn primary" onclick={openNewRule}>
-      {@html svg("plus", "ti")} Создать сценарий «Если → То»
-    </button>
-    <button
-      type="button"
-      class={creator === "scene" ? "btn" : "btn ghost"}
-      onclick={() => { editingRule = null; creator = creator === "scene" ? null : "scene"; }}
-    >
-      + Быстрая сцена
-    </button>
-    <button
-      type="button"
-      class={creator === "ai" ? "btn" : "btn ghost"}
-      onclick={() => { editingRule = null; creator = creator === "ai" ? null : "ai"; }}
-    >
-      {@html svg("sparkles", "ti")} Описать словами (ИИ)
-    </button>
-  </div>
+  {#if editable}
+    <div class="cta-group">
+      <button type="button" class="btn sm" onclick={openNewRule}>
+        {@html svg("plus", "ti")} Сценарий «Если → То»
+      </button>
+      <button
+        type="button"
+        class={["btn sm", creator !== "scene" && "ghost"]}
+        onclick={() => { if (!leaveRule()) return; editingRule = null; creator = creator === "scene" ? null : "scene"; }}
+      >
+        + Быстрая сцена
+      </button>
+      <button
+        type="button"
+        class={["btn sm", creator !== "ai" && "ghost"]}
+        onclick={() => { if (!leaveRule()) return; editingRule = null; creator = creator === "ai" ? null : "ai"; }}
+      >
+        {@html svg("sparkles", "ti")} Описать словами (ИИ)
+      </button>
+    </div>
+  {:else if scenarioCatalog !== null}
+    <p class="note">Этот сервер только выполняет команды и не сохраняет новые сценарии из Джарвиса. Свой сценарий добавьте в сценариях колонки.</p>
+  {/if}
 
   {#if vosk}
     {#if vosk.ok}
@@ -348,6 +365,7 @@
 {#if creator === "rule"}
   {#key editingRule?.id || "new"}
     <RuleBuilder
+      bind:this={builder}
       {entities}
       {areas}
       {haRooms}
@@ -529,8 +547,17 @@
   </div>
 {:else if (autosLoaded || filter === "manual") && visibleAutomations.length === 0 && visibleManual.length === 0}
   <div class="empty">
-    <b>{counts.all === 0 ? "Сценариев пока нет" : "Ничего не нашлось"}</b>
-    <p>{counts.all === 0 ? "Нажмите «+ Создать сценарий «Если → То»», чтобы настроить первое правило." : "Попробуйте сбросить поиск или выбрать другой фильтр."}</p>
+    {#if !showHidden && counts.all === 0 && hiddenCount > 0}
+      <b>Все сценарии скрыты</b>
+      <p>Включите переключатель «Скрытые», чтобы посмотреть их.</p>
+    {:else}
+      <b>{counts.all === 0 ? "Сценариев пока нет" : "Ничего не нашлось"}</b>
+      {#if counts.all !== 0}
+        <p>Попробуйте сбросить поиск или выбрать другой фильтр.</p>
+      {:else if editable}
+        <p>Нажмите «+ Создать сценарий «Если → То»», чтобы настроить первое правило.</p>
+      {/if}
+    {/if}
   </div>
 {:else}
   {#if visibleAutomations.length > 0}
@@ -659,6 +686,7 @@
         <article class="mcard" class:hidden-rule={e.excluded}>
           <div class="mc-h">
             <span class="mc-type">{d === "scene" ? "Сцена" : "Скрипт"}</span>
+            {#if e.excluded}<span class="tag-warn">скрыт от голоса</span>{/if}
             {#if e.area}<span class="mc-area">{e.area}</span>{/if}
           </div>
           <button type="button" class="mc-open" onclick={() => onopen(e)}>
@@ -780,7 +808,7 @@
   .sec-title { margin: 24px 0 12px; font-size: 15px; font-weight: 600; color: var(--fg2); }
   .manual-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
   .mcard { display: grid; gap: 8px; padding: 14px; border-radius: 14px; background: var(--card); border: 1px solid var(--line); }
-  .mc-h { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; color: var(--fg3); }
+  .mc-h { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; color: var(--fg3); }
   .mc-type { padding: 1px 8px; border-radius: 999px; background: var(--raise); color: var(--fg2); }
   .mc-open { text-align: left; background: none; border: 0; padding: 0; cursor: pointer; display: grid; gap: 2px; }
   .mc-open b { font-size: 14.5px; color: var(--fg); overflow-wrap: anywhere; }

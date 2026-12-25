@@ -1,4 +1,4 @@
-import { classicEnabled, voiceEnabled } from "#state/panelState.js";
+import { S, classicEnabled, voiceEnabled } from "#state/panelState.js";
 import { usesOpenAiModel } from "../profileDraft.js";
 
 const engines = [
@@ -37,6 +37,10 @@ const realtimeModels = [
   ["eleven_realtime_v1_mini", "Realtime v1 Mini — быстрый разговор"],
   ["eleven_realtime_v1_max", "Realtime v1 Max — сложные задачи и инструменты"],
 ];
+const liveModels = [
+  ["gpt-live-1.2", "GPT-Live 1.2"],
+  ["gpt-live-1", "GPT-Live 1"],
+];
 const defaultStt = { elevenlabs: "scribe_v2", openai: "gpt-4o-mini-transcribe" };
 const defaultTts = { elevenlabs: "eleven_flash_v2_5", openai: "gpt-4o-mini-tts" };
 const textProviders = [
@@ -51,7 +55,14 @@ const noneTtsProvider = ["none", "Без озвучки (только сигна
 export const modelKind = (provider) => provider === "elevenlabs" || provider === "openai" ? provider : "custom";
 
 export function availableEngines() {
-  return engines.filter(({ id }) => id === "classic" ? classicEnabled() : voiceEnabled(id));
+  const builtin = engines.filter(({ id }) => id === "classic" ? classicEnabled() : voiceEnabled(id));
+  // Realtime-провайдеры из плагинов (#137): выключенный остаётся в списке, чтобы профиль его не потерял.
+  const plugins = (S?.realtime_plugins || []).map(({ id, name, running }) => ({
+    id,
+    name: running ? `${name} — Realtime-плагин` : `${name} — Realtime-плагин (выключен)`,
+    description: "Разговор через сторонний плагин: модель, голос и ключи настраиваются в карточке плагина",
+  }));
+  return [...builtin, ...plugins];
 }
 
 function optionsWithCurrent(options, current, label = current) {
@@ -106,12 +117,13 @@ export function brainOptions(state, profile) {
       text: optionsWithCurrent((state.text_plugins || []).map(({ id, name }) => [id, name]),
         profile.llm_plugin, `${profile.llm_plugin} (отключён)`),
     },
-    models: { backend, gemini, geminiInfo, realtime: realtimeModels, stt: stt.options, tts: tts.options },
+    models: { backend, gemini, geminiInfo, realtime: realtimeModels, live: optionsWithCurrent(liveModels, profile.engine === "openai" ? profile.live_model : ""), stt: stt.options, tts: tts.options },
     initial: {
       backend: chosen(backend, profile.backend_model),
       gemini: defaultGemini,
       geminiModels,
       realtime: chosen(realtimeModels, profile.live_model),
+      live: (profile.engine === "openai" && profile.live_model) || liveModels[0][0],
       stt: stt.values,
       tts: tts.values,
       customLlm: usesOpenAiModel(profile.llm_engine) ? "" : profile.llm_model,

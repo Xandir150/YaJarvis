@@ -52,6 +52,13 @@ pub const MAX_ALARM_FADE_IN_S: u16 = 300;
 pub const MIN_ALARM_VOLUME: u8 = 1;
 pub const MAX_ALARM_VOLUME: u8 = 10;
 pub const DEFAULT_ALARM_VOLUME: u8 = 7;
+/// Сколько звучит сигнал, если его никто не выключил.
+pub const RING_FOR: Duration = Duration::from_secs(180);
+/// Невыключенный будильник повторяется: столько раз и с такой паузой.
+const ALARM_RETRIES: u8 = 3;
+const ALARM_RETRY_AFTER_S: i64 = 300;
+/// Будильник, опоздавший сильнее (колонка была выключена), не звонит — о нём сообщаем.
+const ALARM_MISSED_AFTER_S: i64 = 1800;
 pub const ALARM_VOICE_ONLY_REPLY: &str = "Этот будильник выключается только голосом.";
 
 fn default_alarm_volume() -> u8 {
@@ -137,14 +144,32 @@ struct State {
     ringing: Option<(Item, Instant)>,
     preview: Option<(String, Instant)>,
     clock_requested: Option<Instant>,
+    /// Сколько раз уже повторяли невыключенный будильник.
+    retries: std::collections::HashMap<String, u8>,
 }
+
+/// Напоминание или объявление, которое колонка промолчала («не беспокоить», ночь).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Missed {
+    pub at: i64,
+    pub reminder: bool,
+    pub text: String,
+}
+
+/// Сколько пропущенного хранить и как долго.
+const MISSED_LIMIT: usize = 20;
+const MISSED_FOR_S: i64 = 48 * 3600;
+const MISSED_TEXT_CHARS: usize = 300;
 
 pub type OnReminder = Box<dyn Fn(Item) + Send + Sync>;
 
 pub struct Timers {
     path: PathBuf,
     st: Mutex<State>,
+    missed: Mutex<Vec<Missed>>,
     on_reminder: OnceLock<OnReminder>,
+    /// Включены ли повторы невыключенного будильника (настройка `alarm_repeat`).
+    repeat_alarms: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// Что Джарвис скажет, когда придёт время напоминания.
@@ -171,11 +196,78 @@ impl Timers {
         for item in &mut items {
             item.volume = item.effective_volume();
         }
+        let missed = std::fs::read(path.with_file_name(missed_file(&path))).ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         Arc::new(Self {
+            missed: Mutex::new(missed),
             path,
-            st: Mutex::new(State { items, ringing: None, preview: None, clock_requested: None }),
+            st: Mutex::new(State { items, ringing: None, preview: None, clock_requested: None, retries: Default::default() }),
             on_reminder: OnceLock::new(),
+            repeat_alarms: OnceLock::new(),
         })
+    }
+
+    /// Запомнить то, что колонка промолчала. Без звука и без света.
+    pub fn add_missed(&self, reminder: bool, text: &str, now: i64) {
+        let text: String = text.trim().chars().take(MISSED_TEXT_CHARS).collect();
+        if text.is_empty() {
+            return;
+        }
+        let mut list = self.missed.lock().unwrap();
+        list.retain(|m| now - m.at < MISSED_FOR_S && !(m.reminder == reminder && m.text == text));
+        list.push(Missed { at: now, reminder, text });
+        let extra = list.len().saturating_sub(MISSED_LIMIT);
+        list.drain(..extra);
+        self.save_missed(&list);
+    }
+
+    fn save_missed(&self, list: &[Missed]) {
+        let path = self.path.with_file_name(missed_file(&self.path));
+        let result = serde_json::to_vec(list).map_err(std::io::Error::other)
+            .and_then(|bytes| crate::settings::write_atomic(&path, &bytes, 0o600));
+        if let Err(e) = result {
+            log::warn!("пропущенное: не сохранил: {e}");
+        }
+    }
+
+    /// Ответ на «что я пропустил»; отданное забывается. `None` — спрашивают не об этом.
+    pub fn missed_reply(&self, text: &str, now: &jiff::Zoned) -> Option<String> {
+        if !asks_missed(text) {
+            return None;
+        }
+        let now_s = now.timestamp().as_second();
+        let list = {
+            let mut list = self.missed.lock().unwrap();
+            let taken = std::mem::take(&mut *list);
+            if !taken.is_empty() {
+                self.save_missed(&list);
+            }
+            taken
+        };
+        let lines = list.iter().filter(|m| now_s - m.at < MISSED_FOR_S).map(|m| {
+            let when = jiff::Timestamp::from_second(m.at).ok().map(|t| t.to_zoned(now.time_zone().clone()));
+            let when = when.map_or_else(String::new, |t| {
+                let day = match (now.date() - t.date()).get_days() {
+                    0 => "",
+                    1 => "вчера ",
+                    _ => "позавчера ",
+                };
+                format!("{day}в {:02}:{:02} ", t.hour(), t.minute())
+            });
+            let kind = if m.reminder { "напоминание" } else { "объявление" };
+            format!("{when}{kind}: {}.", m.text.trim_end_matches(['.', '!', ' ']))
+        }).collect::<Vec<_>>();
+        Some(if lines.is_empty() { "Вы ничего не пропустили.".into() } else { format!("Вот что вы пропустили. {}", lines.join(" ")) })
+    }
+
+    /// Откуда узнавать, включены ли повторы. Не задано — выключены.
+    pub fn set_repeat_alarms(&self, f: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.repeat_alarms.set(Box::new(f));
+    }
+
+    fn repeats_alarms(&self) -> bool {
+        self.repeat_alarms.get().is_some_and(|f| f())
     }
 
     /// Новое напоминание: ядро заранее озвучивает его текст, чтобы в срок сказать сразу.
@@ -403,35 +495,86 @@ impl Timers {
 
     /// Проверяет сработавшие элементы на момент `now_unix`. Возвращает сработавший элемент.
     pub fn check_due(&self, now_unix: i64, now_zoned: &jiff::Zoned) -> Option<Item> {
-        let mut st = self.st.lock().unwrap();
-        if let Some((_, since)) = &st.ringing
-            && since.elapsed() > Duration::from_secs(180)
-        {
-            st.ringing = None;
-        }
-        // A single player owns the signal. Leave simultaneous deadlines pending.
-        if st.ringing.is_some() { return None; }
-        let idx = st.items.iter().enumerate()
-            .filter(|(_, i)| i.active() && i.deadline() <= now_unix)
-            .min_by_key(|(_, i)| i.deadline())?.0;
-        let item = &mut st.items[idx];
-        let fired = item.clone();
-        item.snooze_at = None;
-        if item.kind == Kind::Timer {
-            st.items.remove(idx);
-        } else if item.enabled && item.fire_at <= now_unix {
-            if !item.repeat_days.is_empty()
-                && let Some(next) = next_repeat_fire(now_zoned, item.fire_at, &item.repeat_days) {
-                item.fire_at = next;
-            } else {
-                item.enabled = false;
+        let mut missed = Vec::new();
+        let fired = self.take_due(now_unix, now_zoned, &mut missed);
+        for at in missed {
+            let Some((hour, minute)) = item_clock_hm(at, now_zoned.time_zone()) else { continue };
+            log::warn!("Расписание: пропущен будильник на {hour:02}:{minute:02}");
+            // Через минуту после запуска: голосу нужно время подняться.
+            let label = format!("пропущен будильник на {hour:02}:{minute:02}");
+            if let Err(e) = self.try_add(Kind::Reminder, now_unix + 60, 0, label, vec![]) {
+                log::warn!("Расписание: не удалось сообщить о пропуске: {e}");
             }
         }
-        st.items.sort_by_key(Item::deadline);
-        // Уже сохранённый сигнал должен прозвучать даже при отказе диска.
+        fired
+    }
+
+    fn take_due(&self, now_unix: i64, now_zoned: &jiff::Zoned, missed: &mut Vec<i64>) -> Option<Item> {
+        let repeats = self.repeats_alarms();
+        let mut st = self.st.lock().unwrap();
+        self.expire_ringing(&mut st, now_unix, RING_FOR);
+        // A single player owns the signal. Leave simultaneous deadlines pending.
+        if st.ringing.is_some() { return None; }
+        loop {
+            let idx = st.items.iter().enumerate()
+                .filter(|(_, i)| i.active() && i.deadline() <= now_unix)
+                .min_by_key(|(_, i)| i.deadline())?.0;
+            let item = &mut st.items[idx];
+            let fired = item.clone();
+            let late = repeats && item.kind == Kind::Alarm && now_unix - item.deadline() > ALARM_MISSED_AFTER_S;
+            // Очередной срок, а не повтор и не «отложить»: счётчик повторов начинается заново.
+            let fresh = item.snooze_at.is_none();
+            item.snooze_at = None;
+            if item.kind == Kind::Timer {
+                st.items.remove(idx);
+            } else if item.enabled && item.fire_at <= now_unix {
+                if !item.repeat_days.is_empty()
+                    && let Some(next) = next_repeat_fire(now_zoned, item.fire_at, &item.repeat_days) {
+                    item.fire_at = next;
+                } else {
+                    item.enabled = false;
+                }
+            }
+            st.items.sort_by_key(Item::deadline);
+            // Уже сохранённый сигнал должен прозвучать даже при отказе диска.
+            let _ = self.save_items(&st.items);
+            if fresh || late { st.retries.remove(&fired.id); }
+            if late {
+                missed.push(fired.deadline());
+                continue;
+            }
+            st.ringing = Some((fired.clone(), Instant::now()));
+            return Some(fired);
+        }
+    }
+
+    /// Отзвонивший своё сигнал умолкает; будильник, если повторы включены, откладывается и звонит снова.
+    fn expire_ringing(&self, st: &mut State, now_unix: i64, after: Duration) {
+        if !st.ringing.as_ref().is_some_and(|(_, since)| since.elapsed() >= after) { return; }
+        let Some((item, _)) = st.ringing.take() else { return };
+        if item.kind != Kind::Alarm || !self.repeats_alarms() { return; }
+        let done = st.retries.get(&item.id).copied().unwrap_or(0);
+        if done >= ALARM_RETRIES {
+            st.retries.remove(&item.id);
+            return;
+        }
+        let Some(alarm) = st.items.iter_mut().find(|i| i.id == item.id) else { return };
+        alarm.snooze_at = Some(now_unix + ALARM_RETRY_AFTER_S);
+        st.retries.insert(item.id, done + 1);
         let _ = self.save_items(&st.items);
-        st.ringing = Some((fired.clone(), Instant::now()));
-        Some(fired)
+    }
+
+    /// Голосовое «выключи будильник» в паузе между повторами отменяет повтор, а не сам будильник.
+    fn cancel_retry(&self, st: &mut State) -> Option<String> {
+        let idx = st.items.iter().position(|i| i.snooze_at.is_some() && st.retries.contains_key(&i.id))?;
+        if !st.items[idx].dismiss_mode.allows_voice() {
+            return Some(ALARM_BUTTON_ONLY_REPLY.into());
+        }
+        st.items[idx].snooze_at = None;
+        let id = st.items[idx].id.clone();
+        st.retries.remove(&id);
+        let _ = self.save_items(&st.items);
+        Some("Повтор будильника отменён.".into())
     }
 
     pub fn snooze(&self, now: i64, seconds: i64) -> Result<(), String> {
@@ -547,8 +690,9 @@ impl Timers {
         if items.is_empty() { return "Подходящих таймеров нет.".into(); }
         if action == "remaining" {
             self.show_item(&items[0]);
-            return items.iter().map(|i| format!("Таймер {}{} — осталось {}.",
-                i.label, if i.paused_s.is_some() { " на паузе" } else { "" },
+            return items.iter().map(|i| format!("Таймер{}{}{} — осталось {}.",
+                if i.label.is_empty() { "" } else { " " }, i.label,
+                if i.paused_s.is_some() { " на паузе" } else { "" },
                 format_duration_spoken_ru(i.remaining(now)))).collect::<Vec<_>>().join(" ");
         }
         if items.len() != 1 { return "Уточните название таймера.".into(); }
@@ -592,10 +736,9 @@ impl Timers {
                     std::thread::sleep(Duration::from_millis(250));
                     // Don't let an old loop inherit the next ringing item after dismiss.
                     if worker.as_ref().is_some_and(|h| !h.is_finished()) {
+                        let now_u = tz_fn().timestamp().as_second();
                         let mut st = this.st.lock().unwrap();
-                        if st.ringing.as_ref().is_some_and(|(_,at)|at.elapsed()>=Duration::from_secs(180)) {
-                            st.ringing = None;
-                        }
+                        this.expire_ringing(&mut st, now_u, RING_FOR);
                         continue;
                     }
                     let now_z = tz_fn();
@@ -760,6 +903,11 @@ impl Timers {
                     st.ringing = None;
                     return Some("Сигнал выключен.".into());
                 }
+                if !all && kind != Some(Kind::Timer) && kind != Some(Kind::Reminder)
+                    && let Some(answer) = self.cancel_retry(&mut st)
+                {
+                    return Some(answer);
+                }
                 if kind == Some(Kind::Timer) && !all {
                     drop(st);
                     return Some(self.control("cancel", text, now_u));
@@ -903,12 +1051,13 @@ impl Timers {
                 "Отменено.".into()
             }
             "set_timer" => {
-                let secs = duration_arg(args);
-                if !(1..=86400).contains(&secs) {
-                    return "Укажи длительность таймера от 1 секунды до 24 часов.".into();
-                }
-                self.try_add(Kind::Timer, now_u + secs, secs, label, vec![])
-                    .map(|item| timer_set_reply(secs, &item.label)).unwrap_or_else(|e| e)
+                let secs = if let Some(time) = args["time"].as_str().filter(|s| !s.trim().is_empty()) {
+                    let Some((h, m)) = parse_hhmm(time) else { return "Уточните время окончания таймера.".into() };
+                    let Some(secs) = timer_until(now, h, m) else { return "Не удалось вычислить время таймера.".into() };
+                    secs
+                } else { duration_arg(args) };
+                self.create_command(TimerCmd::SetTimer { secs, label }, now, default_alarm_dismiss)
+                    .unwrap_or_else(|e| e)
             }
             "set_alarm" => {
                 let days: Vec<u8> = args["repeat_days"]
@@ -1177,6 +1326,25 @@ fn consume_ru_num(words: &[&str]) -> Option<(i64, usize)> {
     Some((a, 1))
 }
 
+fn missed_file(schedule: &Path) -> String {
+    let stem = schedule.file_stem().and_then(|s| s.to_str()).unwrap_or("timers");
+    format!("{stem}-missed.json")
+}
+
+/// «Что я пропустил?» — только целая фраза, с обычными концовками.
+pub fn asks_missed(text: &str) -> bool {
+    let n = norm(text);
+    let mut n = n.as_str();
+    for prefix in ["джарвис ", "алиса ", "яндекс ", "а ", "ну ", "скажи ", "расскажи "] {
+        n = n.strip_prefix(prefix).unwrap_or(n);
+    }
+    for suffix in [" пожалуйста", " пока спал", " пока спала", " пока меня не было", " за ночь"] {
+        n = n.strip_suffix(suffix).unwrap_or(n);
+    }
+    matches!(n, "что я пропустил" | "что я пропустила" | "что мы пропустили" | "что пропущено" | "что я тут пропустил"
+        | "пропущенные напоминания" | "пропущенные объявления" | "пропущенные сообщения" | "есть пропущенные" | "есть ли пропущенные")
+}
+
 /// Restricted grammar for an active signal. Never dispatch home or media commands.
 pub fn ringing_delay(text: &str) -> Option<i64> {
     let n=norm(text);
@@ -1230,7 +1398,20 @@ fn duration_part(words: &[&str]) -> Option<(i64, usize)> {
         .then(|| (duration_unit(w).unwrap(), 1))
 }
 
-fn parse_duration_slice(words: &[&str]) -> Option<(i64, usize)> {
+/// Просьба поставить таймер, после которой идёт ещё один вопрос или команда.
+fn sets_timer_and_asks(words: &[&str]) -> bool {
+    let Some(timer) = words.iter().position(|w| matches!(*w, "таймер" | "засеки")) else { return false };
+    let sets = words[timer] == "засеки" || words[..timer].iter().any(|w| matches!(*w,
+        "поставь" | "поставить" | "заведи" | "запусти" | "включи" | "установи" | "сделай" | "создай"));
+    let Some((at, used)) = (timer + 1..words.len())
+        .find_map(|i| parse_duration_slice(&words[i..]).map(|(_, used)| (i, used))) else { return false };
+    let tail = &words[at + used..];
+    let tail = tail.strip_prefix(&["и"]).or_else(|| tail.strip_prefix(&["а"])).unwrap_or(tail);
+    sets && matches!(tail, ["скажи" | "расскажи" | "ответь" | "подскажи" | "посчитай" | "сколько" | "какая" | "какой" | "какое" | "когда", ..]
+        | ["еще" | "заодно" | "потом", "скажи" | "расскажи" | "ответь" | "подскажи" | "посчитай" | "сколько", ..])
+}
+
+pub(crate) fn parse_duration_slice(words: &[&str]) -> Option<(i64, usize)> {
     let mut i = 0;
     let mut total = 0i64;
     while i < words.len() {
@@ -1240,6 +1421,36 @@ fn parse_duration_slice(words: &[&str]) -> Option<(i64, usize)> {
         i = start + used;
     }
     (i > 0).then_some((total, i))
+}
+
+fn timer_until(now: &jiff::Zoned, hour: u8, minute: u8) -> Option<i64> {
+    let fire = next_clock_fire(now, hour, minute, &[])?;
+    // В день перевода часов указанная минута может не существовать.
+    (item_clock_hm(fire, now.time_zone()) == Some((hour, minute)))
+        .then(|| fire - now.timestamp().as_second())
+}
+
+pub(crate) fn timer_clock(words: &[&str]) -> Option<(u8, u8, usize)> {
+    // «До восьми тридцати вечера», в том числе после удаления двоеточия
+    // распознавателем. Не меняем падежи в названии таймера.
+    let clock: Vec<_> = words.iter().map(|&w| match w {
+        "нуля" | "ноля" => "ноль", "одного" | "часу" => "один", "двух" => "два",
+        "трех" => "три", "четырех" => "четыре", "пяти" => "пять", "шести" => "шесть",
+        "семи" => "семь", "восьми" => "восемь", "девяти" => "девять", "десяти" => "десять",
+        "одиннадцати" => "одиннадцать", "двенадцати" => "двенадцать", "тринадцати" => "тринадцать",
+        "четырнадцати" => "четырнадцать", "пятнадцати" => "пятнадцать", "шестнадцати" => "шестнадцать",
+        "семнадцати" => "семнадцать", "восемнадцати" => "восемнадцать", "девятнадцати" => "девятнадцать",
+        "двадцати" => "двадцать", "тридцати" => "тридцать", "сорока" => "сорок", "пятидесяти" => "пятьдесят",
+        _ => w,
+    }).collect();
+    if let [h, m, ..] = clock.as_slice()
+        && h.bytes().all(|c| c.is_ascii_digit()) && m.len() == 2 && m.bytes().all(|c| c.is_ascii_digit()) {
+        let hhmm = format!("{h}:{m}");
+        let mut parts = vec![hhmm.as_str()];
+        parts.extend_from_slice(&clock[2..]);
+        return parse_clock_slice(&parts).map(|(h, m, n)| (h, m, n + 1));
+    }
+    parse_clock_slice(&clock)
 }
 
 fn parse_clock_slice(words: &[&str]) -> Option<(u8, u8, usize)> {
@@ -1395,6 +1606,9 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
             .map(|(_,w)| *w).collect::<Vec<_>>().join(" ");
         return Some(TimerCmd::ShiftTimer { seconds, label });
     }
+    // «Поставь таймер на 9 минут и скажи, сколько будет 12 на 12»: здесь две просьбы, и «сколько»
+    // не про остаток. Такую фразу целиком разбирает модель, она умеет и поставить таймер, и ответить.
+    if sets_timer_and_asks(&words) { return None; }
     if clean.contains("таймер") || clean == "сколько осталось" || clean == "сколько времени осталось" {
         let action = if clean.contains("сколько") || clean.contains("остаток") { Some("remaining") }
             else if clean.contains("на пауз") || clean.starts_with("пауза таймер") || clean.contains("приостанови") { Some("pause") }
@@ -1442,6 +1656,18 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     // Таймер: "поставь таймер на ...", "засеки ...", "таймер на ..."
     if let ["таймер" | "засеки", rest @ ..] = object {
         let rest = rest.strip_prefix(&["мне"]).unwrap_or(rest);
+        if let Some(pos) = rest.iter().position(|&w| w == "до")
+            && !(0..pos).any(|i| parse_duration_slice(&rest[i..pos]).is_some()) {
+            let tail = &rest[pos + 1..];
+            let Some((h, m, used)) = timer_clock(tail) else {
+                return Some(TimerCmd::Clarify("До какого времени поставить таймер?"));
+            };
+            let Some(secs) = timer_until(now, h, m) else {
+                return Some(TimerCmd::Clarify("Уточните время окончания таймера."));
+            };
+            let label = rest[..pos].iter().chain(&tail[used..]).copied().collect::<Vec<_>>().join(" ");
+            return Some(TimerCmd::SetTimer { secs, label });
+        }
         let Some((start, (secs, used))) = (0..rest.len()).find_map(|i| {
             parse_duration_slice(&rest[i..]).map(|span| (i, span))
         }) else { return Some(TimerCmd::Clarify("На сколько поставить таймер?")); };
@@ -1512,6 +1738,113 @@ mod tests {
 
     fn test_now() -> jiff::Zoned {
         "2026-11-28T10:00:00+03:00[Europe/Moscow]".parse().unwrap()
+    }
+
+    #[test]
+    fn timer_until_clock_counts_down_on_display_and_survives_restart() {
+        let now: jiff::Zoned = "2026-12-18T19:20:17+03:00[Europe/Minsk]".parse().unwrap();
+        let t0 = now.timestamp().as_second();
+        let path = std::env::temp_dir().join(format!("timer-until-{}.json", rand_hex(6)));
+        let cmd = crate::fastcmd::command_for_phrase("Джарвис, таймер до 20:30.", "Джарвис");
+        assert!(crate::fastcmd::clarification(&cmd).is_none());
+        let t = Timers::open(&path);
+        assert!(t.handle_voice(&cmd, &now).unwrap().contains("отсчёт пошёл"));
+        let preview = t.preview().unwrap();
+        assert_eq!(preview.kind, Kind::Timer);
+        assert_eq!(preview.duration_s, 4183);
+        assert_eq!(preview.fire_at, t0 + 4183);
+        assert_eq!(item_clock_hm(preview.fire_at, now.time_zone()), Some((20, 30)));
+        let t = Timers::open(&path);
+        let (items, _) = t.display_items();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].enabled);
+        for (elapsed, digits) in [(0, (1, 9)), (583, (1, 0)), (584, (59, 59)),
+            (585, (59, 58)), (4182, (0, 1)), (4183, (0, 0))] {
+            assert_eq!(crate::timer_digits(items[0].remaining(t0 + elapsed) as f64), digits);
+        }
+        assert!(t.check_due(t0 + 4182, &now).is_none());
+        assert_eq!(t.check_due(t0 + 4183, &now).unwrap().kind, Kind::Timer);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn timer_until_clock_understands_spoken_time_midnight_and_bad_values() {
+        let now: jiff::Zoned = "2026-12-18T20:29:50+03:00[Europe/Minsk]".parse().unwrap();
+        for command in ["таймер до 20:30", "засеки до 20 30", "поставь таймер до восьми тридцати вечера",
+            "таймер до двадцати часов тридцати минут", "таймер до двадцать тридцать"] {
+            assert_eq!(parse_voice_command(command, &now), Some(TimerCmd::SetTimer { secs: 10, label: String::new() }), "{command}");
+        }
+        for (cmd, secs, name) in [("таймер чай до 00:05", 12910, "чай"), ("таймер до 20:15 суп", 85510, "суп"),
+            ("таймер до 20 03", 84790, ""), ("таймер на 20 минут", 1200, "")] {
+            assert_eq!(parse_voice_command(cmd, &now), Some(TimerCmd::SetTimer { secs, label: name.into() }));
+        }
+        for cmd in ["таймер до", "таймер до 25:00", "таймер до 23:61", "таймер до 24 10"] {
+            assert!(matches!(parse_voice_command(cmd, &now), Some(TimerCmd::Clarify(_))));
+        }
+        assert!(matches!(parse_voice_command("будильник на 20:30", &now), Some(TimerCmd::SetAlarm { .. })));
+        assert!(matches!(parse_voice_command("отмени таймер до 20:30", &now), Some(TimerCmd::Cancel { .. })));
+        let path = std::env::temp_dir().join(format!("timer-tool-{}.json", rand_hex(6)));
+        let t = Timers::open(&path);
+        let reply = t.handle_tool(&json!({"action":"set_timer", "time":"20:30"}), &now);
+        assert!(reply.contains("10 секунд"), "{reply}");
+        assert_eq!(t.list()[0].duration_s, 10);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn unanswered_alarm_rings_again_and_can_be_stopped_between_rings() {
+        let p = std::env::temp_dir().join(format!("retry-{}.json", rand_hex(6)));
+        let z = test_now();
+        let mut now = z.timestamp().as_second();
+        let t = Timers::open(&p);
+        t.set_repeat_alarms(|| true);
+        let alarm = t.add_alarm(now, String::new(), vec![], DismissMode::Both, 0, true);
+        for _ in 0..ALARM_RETRIES {
+            assert_eq!(t.check_due(now, &z).unwrap().id, alarm.id);
+            t.expire_ringing(&mut t.st.lock().unwrap(), now, Duration::ZERO);
+            assert_eq!(t.get(&alarm.id).unwrap().deadline(), now + ALARM_RETRY_AFTER_S);
+            now += ALARM_RETRY_AFTER_S;
+        }
+        assert!(t.check_due(now, &z).is_some());
+        t.expire_ringing(&mut t.st.lock().unwrap(), now, Duration::ZERO);
+        assert!(!t.get(&alarm.id).unwrap().active(), "после трёх повторов сигнал кончается");
+
+        let daily = t.add_alarm(now, String::new(), vec![0, 1, 2, 3, 4, 5, 6], DismissMode::Both, 0, true);
+        assert!(t.check_due(now, &z).is_some());
+        t.expire_ringing(&mut t.st.lock().unwrap(), now, Duration::ZERO);
+        assert_eq!(t.handle_voice("выключи будильник", &z).unwrap(), "Повтор будильника отменён.");
+        let left = t.get(&daily.id).unwrap();
+        assert!(left.enabled && left.snooze_at.is_none(), "сам будильник остаётся");
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn without_the_setting_alarm_rings_once_even_when_late() {
+        let p = std::env::temp_dir().join(format!("once-{}.json", rand_hex(6)));
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        let t = Timers::open(&p);
+        let alarm = t.add_alarm(now - 3 * 3600, String::new(), vec![], DismissMode::Both, 0, true);
+        assert_eq!(t.check_due(now, &z).unwrap().id, alarm.id);
+        t.expire_ringing(&mut t.st.lock().unwrap(), now, Duration::ZERO);
+        assert!(!t.is_ringing() && !t.get(&alarm.id).unwrap().active());
+        assert!(t.check_due(now + ALARM_RETRY_AFTER_S, &z).is_none());
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn long_overdue_alarm_reports_instead_of_ringing() {
+        let p = std::env::temp_dir().join(format!("missed-{}.json", rand_hex(6)));
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        let t = Timers::open(&p);
+        t.set_repeat_alarms(|| true);
+        let alarm = t.add_alarm(now - 3 * 3600, String::new(), vec![], DismissMode::Both, 0, true);
+        assert!(t.check_due(now, &z).is_none());
+        assert!(!t.get(&alarm.id).unwrap().active());
+        let note = t.check_due(now + 60, &z).unwrap();
+        assert_eq!((note.kind, note.label.as_str()), (Kind::Reminder, "пропущен будильник на 07:00"));
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]
@@ -1708,6 +2041,38 @@ mod tests {
     }
 
     #[test]
+    fn missed_messages_are_kept_and_told_once() {
+        let p = std::env::temp_dir().join(format!("missed-{}.json", rand_hex(6)));
+        let t = Timers::open(&p);
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        assert_eq!(t.missed_reply("который час", &z), None);
+        assert_eq!(t.missed_reply("Что я пропустил?", &z).unwrap(), "Вы ничего не пропустили.");
+        t.add_missed(true, "Позвонить маме", now - 3600);
+        t.add_missed(false, "Стирка закончилась.", now - 60);
+        t.add_missed(false, "Стирка закончилась.", now);
+        t.add_missed(false, "  ", now);
+        t.add_missed(false, "старое", now - MISSED_FOR_S - 1);
+        // переживает перезапуск
+        let t = Timers::open(&p);
+        let reply = t.missed_reply("Джарвис, что я пропустила пока спала?", &z).unwrap();
+        assert_eq!(reply.matches("Стирка закончилась.").count(), 1, "{reply}");
+        assert!(reply.contains("напоминание: Позвонить маме."), "{reply}");
+        assert!(!reply.contains("старое"), "{reply}");
+        assert!(reply.find("Позвонить").unwrap() < reply.find("Стирка").unwrap(), "{reply}");
+        assert_eq!(t.missed_reply("что я пропустил", &z).unwrap(), "Вы ничего не пропустили.");
+        assert_eq!(Timers::open(&p).missed_reply("что я пропустил", &z).unwrap(), "Вы ничего не пропустили.");
+        for i in 0..MISSED_LIMIT + 5 {
+            t.add_missed(false, &format!("номер {i}"), now);
+        }
+        let reply = t.missed_reply("пропущенные объявления", &z).unwrap();
+        assert_eq!(reply.matches("объявление:").count(), MISSED_LIMIT);
+        assert!(!reply.contains("номер 0."), "{reply}");
+        let _ = std::fs::remove_file(p.with_file_name(missed_file(&p)));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
     fn bluetooth_confusion_only_dismisses_a_ringing_alarm() {
         let p = std::env::temp_dir().join(format!("dismiss-{}.json", rand_hex(6)));
         let t = Timers::open(&p);
@@ -1770,6 +2135,23 @@ mod tests {
             parse_voice_command("отмени все будильники", &now),
             Some(TimerCmd::Cancel { kind: Some(Kind::Alarm), all: true })
         );
+    }
+
+    #[test]
+    fn timer_with_a_question_goes_to_the_model() {
+        let z = test_now();
+        for phrase in [
+            "поставь таймер на 9 минут и скажи сколько будет 12 умножить на 12",
+            "засеки пять минут и скажи какая погода",
+            "поставь таймер на 10 минут сколько будет два плюс два",
+        ] {
+            assert_eq!(parse_voice_command(phrase, &z), None, "{phrase}");
+        }
+        // Обычные команды и вопросы об остатке остаются местными.
+        assert!(matches!(parse_voice_command("поставь таймер на 9 минут", &z), Some(TimerCmd::SetTimer { secs: 540, .. })));
+        assert!(matches!(parse_voice_command("поставь таймер на 9 минут яйца и чай", &z), Some(TimerCmd::SetTimer { secs: 540, .. })));
+        assert!(matches!(parse_voice_command("сколько осталось на таймере", &z), Some(TimerCmd::Control("remaining", _))));
+        assert!(matches!(parse_voice_command("скажи сколько осталось на таймере на 5 минут", &z), Some(TimerCmd::Control("remaining", _))));
     }
 
     #[test]

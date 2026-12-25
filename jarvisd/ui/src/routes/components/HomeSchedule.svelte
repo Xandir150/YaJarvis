@@ -53,7 +53,8 @@
       const data = await api("GET", "/api/timers", undefined, {signal});
       if (current !== seq || signal.aborted) return;
       ringing = data.ringing;
-      items = (data.items || []).filter(i => i.id !== ringing?.id && (i.kind === "alarm" || i.enabled || i.paused || i.snooze_at))
+      items = [...(data.items || []), ...(data.delayed || [])]
+        .filter(i => i.id !== ringing?.id && (i.kind === "alarm" || i.enabled || i.paused || i.snooze_at))
         .sort((a,b) => priority(a) - priority(b));
       today = data.today || "";
       nextHour = data.next_hour || "";
@@ -103,7 +104,9 @@
 
 {#snippet symbol(kind)}
   <svg class="symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    {#if kind === "alarm"}
+    {#if kind === "action"}
+      <path d="M13 2 4 14h7l-1 8 9-12h-7Z"/>
+    {:else if kind === "alarm"}
       <circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5M2 6l4-4M18 2l4 4M6.5 19l-2 2.5m13-2.5 2 2.5"/>
     {:else if kind === "timer"}
       <circle cx="12" cy="14" r="8"/><path d="M10 2h4M12 6V2m6 6 2-2m-8 8 3-3"/>
@@ -114,7 +117,10 @@
 {/snippet}
 
 <section class="card agenda" aria-label="Расписание">
-  <h2 class="agenda-h">Расписание</h2>
+  <div class="agenda-top">
+    <h2 class="agenda-h">Расписание</h2>
+    <a class="meta agenda-all" href="/#alarms">Будильники и настройки {@html icon("right")}</a>
+  </div>
   {#if error}
     <p class="err" role="alert">Расписание не обновилось <button type="button" disabled={busy} onclick={load}>Повторить</button></p>
   {/if}
@@ -148,6 +154,9 @@
             <button type="button" disabled={busy} aria-label={item.paused ? "Продолжить таймер" : "Пауза таймера"}
               onclick={() => change("PUT",path,{action:item.paused ? "resume" : "pause"})}>{@html icon(item.paused ? "play" : "pause")}</button>
             <button type="button" disabled={busy} aria-label="Отменить таймер" onclick={() => change("DELETE",path)}>{@html icon("x")}</button>
+          {:else if item.kind === "action"}
+            <div class="summary">{@render summary()}</div>
+            <button type="button" disabled={busy} aria-label={"Отменить · " + title} onclick={() => change("DELETE",path)}>{@html icon("x")}</button>
           {:else}
             <button type="button" class="summary" aria-label={"Изменить · " + title + " " + item.time} disabled={busy}
               onclick={() => editor = item}>{@render summary()}</button>
@@ -205,7 +214,11 @@
   .create button {flex-direction:row;font-size:clamp(11px,3.55cqi,14px);gap:4px;padding:0}
   .create :global(.ic) {width:16px;height:16px;color:var(--acc-ink);stroke-width:2}
   .none {flex:1;display:grid;place-items:center;min-height:96px;margin:0;color:var(--fg2);font:500 14px/1.4 var(--sans);text-align:center}
-  .agenda-h {margin:0;padding:12px 0 4px;color:var(--fg2);font:650 13px/1.3 var(--sans)}
+  .agenda-top {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0 4px}
+  .agenda-h {margin:0;color:var(--fg2);font:650 13px/1.3 var(--sans)}
+  .agenda-all {display:inline-flex;align-items:center;gap:2px;color:var(--fg3);text-decoration:none}
+  .agenda-all:hover {color:var(--acc-ink)}
+  .agenda-all :global(.ic) {width:14px;height:14px}
   .events {min-height:0;overflow:auto;scrollbar-width:none;padding-block:5px;flex:1}
   .event,.ringing,.summary {display:flex;align-items:center}
   .event,.ringing {padding:6px 0;min-height:56px}

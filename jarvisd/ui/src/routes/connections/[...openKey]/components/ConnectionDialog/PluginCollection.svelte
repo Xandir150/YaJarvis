@@ -1,6 +1,7 @@
 <script>
+  import SettingRange from "#components/SettingRange.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
-  import { icon } from "#helpers/core.js";
+  import { icon, toast } from "#helpers/core.js";
   import PluginCollection from "./PluginCollection.svelte";
   import styles from "./PluginCollection.module.css";
 
@@ -15,6 +16,8 @@
   let editingIndex = $state(null);
   let editingRow = $state(null);
   let activeSection = $state("");
+  let importInput = $state(null);
+  let failedIcons = $state({});
 
   const isCollection = (f) => f?.type === "table" || f?.type === "repeater" || f?.type === "sequence";
   const clone = (v) => JSON.parse(JSON.stringify(v ?? null));
@@ -31,6 +34,10 @@
           .slice(0, 3)
           .map((f) => ({ key: f.key, label: f.label || f.key })),
   );
+
+  // Картинка или ссылка хотя бы в одной записи — место под них есть во всех, иначе столбцы разъезжаются.
+  let hasIcons = $derived(rows.some((row) => rowIcon(row)));
+  let hasLinks = $derived(rows.some((row) => rowUrl(row)));
 
   let sections = $derived.by(() => {
     const map = new Map();
@@ -55,9 +62,20 @@
     }
   });
 
+  function isRangeField(sub) {
+    if (!sub) return false;
+    if (sub.type === "range") return true;
+    if (sub.type !== "number") return false;
+    if (sub.min == null || sub.max == null || sub.min === "" || sub.max === "") return false;
+    const min = Number(sub.min);
+    const max = Number(sub.max);
+    return Number.isFinite(min) && Number.isFinite(max) && max > min;
+  }
+
   function defaultValueFor(sub) {
     if (sub.default !== undefined && sub.default !== null) return clone(sub.default);
     if (sub.type === "bool") return false;
+    if (isRangeField(sub)) return Number.isFinite(Number(sub.min)) ? Number(sub.min) : 0;
     if (sub.type === "number") return null;
     if (sub.type === "select") return sub.options?.[0] ?? "";
     if (isCollection(sub)) return [];
@@ -149,6 +167,100 @@
     if (val === null || val === undefined || val === "") return "—";
     return String(val);
   }
+  function exportJson() {
+    const filename = `${String(field?.key || "list").replace(/[^a-z0-9_-]+/gi, "_")}.json`;
+    const blob = new Blob([JSON.stringify(rows, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function handleImport(event) {
+    const input = event.currentTarget;
+    const file = input?.files?.[0];
+    if (input) input.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!Array.isArray(parsed)) {
+        toast("Файл должен содержать JSON-массив записей");
+        return;
+      }
+      const normalized = parsed
+        .filter((item) => item && typeof item === "object" && !Array.isArray(item))
+        .slice(0, maxItems)
+        .map((item) => normalizeRow(item));
+      if (!normalized.length && parsed.length > 0) {
+        toast("В файле нет подходящих записей");
+        return;
+      }
+      editingIndex = null;
+      editingRow = null;
+      onchange(normalized);
+      const trimmed = parsed.length > maxItems ? ` (ограничено до ${maxItems})` : "";
+      toast(`Импортировано записей: ${normalized.length}${trimmed}. Нажмите «Сохранить».`);
+    } catch {
+      toast("Не удалось прочитать JSON-файл");
+    }
+  }
+
+  function normalizeHttpUrl(raw) {
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (!/^https?:\/\/\S+$/i.test(trimmed)) return "";
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "http:" || parsed.protocol === "https:" ? trimmed : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function isImageField(sub) {
+    if (!sub || isCollection(sub)) return false;
+    if (sub.type === "image") return true;
+    const isText = !sub.type || sub.type === "text";
+    return isText && /^(icon|art|thumb|cover|image|logo)$/i.test(String(sub.key || ""));
+  }
+
+  function rowIcon(row) {
+    if (!row || typeof row !== "object") return "";
+    for (const key of ["icon", "art", "thumb", "cover", "image", "logo"]) {
+      const found = normalizeHttpUrl(row[key]);
+      if (found) return found;
+    }
+    for (const sub of subfields) {
+      if (!isImageField(sub)) continue;
+      const found = normalizeHttpUrl(row[sub.key]);
+      if (found) return found;
+    }
+    return "";
+  }
+
+  function markIconFailed(url) {
+    if (url && !failedIcons[url]) {
+      failedIcons = { ...failedIcons, [url]: true };
+    }
+  }
+
+  function rowUrl(row) {
+    if (!row || typeof row !== "object") return "";
+    const direct = normalizeHttpUrl(row.url);
+    if (direct) return direct;
+    for (const sub of subfields) {
+      // адрес обложки — не ссылка на саму запись
+      if (isCollection(sub) || isImageField(sub)) continue;
+      const found = normalizeHttpUrl(row[sub.key]);
+      if (found) return found;
+    }
+    return "";
+  }
 </script>
 
 {#snippet controlFor(sub, val, id, onSet)}
@@ -166,6 +278,13 @@
     </select>
   {:else if sub.type === "bool"}
     <SettingSelect {id} label={sub.label || sub.key} value={Boolean(val)} onchange={(next) => onSet(next)} />
+  {:else if isRangeField(sub)}
+    {@const min = Number.isFinite(Number(sub.min)) ? Number(sub.min) : 0}
+    {@const max = Number.isFinite(Number(sub.max)) && Number(sub.max) > min ? Number(sub.max) : min + 100}
+    {@const step = Number.isFinite(Number(sub.step)) && Number(sub.step) > 0 ? Number(sub.step) : 1}
+    {@const cur = Number.isFinite(Number(val)) ? Math.min(max, Math.max(min, Number(val))) : min}
+    <SettingRange {id} label={sub.label || sub.key} {min} {max} {step} value={cur}
+      format={(v) => `${v}${sub.unit || ""}`} onchange={(next) => onSet(next)} />
   {:else if sub.type === "number"}
     <input
       {id}
@@ -184,6 +303,25 @@
       value={val ?? ""}
       oninput={(e) => onSet(e.currentTarget.value)}
     ></textarea>
+  {:else if isImageField(sub)}
+    {@const previewUrl = normalizeHttpUrl(val)}
+    <div class={styles.inputWithPreview}>
+      {#if previewUrl && !failedIcons[previewUrl]}
+        <img class={styles.previewThumb} src={previewUrl} alt="" loading="lazy"
+          referrerpolicy="no-referrer" onerror={() => markIconFailed(previewUrl)} />
+      {:else if previewUrl}
+        <span class={styles.thumbFallback} title="Не удалось загрузить изображение">{@html icon("music")}</span>
+      {/if}
+      <input
+        {id}
+        type="text"
+        autocomplete="off"
+        autocapitalize="off"
+        spellcheck="false"
+        value={val ?? ""}
+        oninput={(e) => onSet(e.currentTarget.value)}
+      />
+    </div>
   {:else}
     <input
       {id}
@@ -202,7 +340,19 @@
     {#if rows.length}
       <div class={styles.list} role="list">
         {#each rows as row, index (index)}
-          <div class={[styles.row, { [styles.editing]: editingIndex === index }]} role="listitem" data-col-row={index}>
+          {@const href = rowUrl(row)}
+          {@const iconUrl = rowIcon(row)}
+          <div class={[styles.row, { [styles.editing]: editingIndex === index, [styles.hasThumb]: hasIcons }]} role="listitem" data-col-row={index}>
+            {#if iconUrl}
+              {#if !failedIcons[iconUrl]}
+                <img class={styles.thumb} src={iconUrl} alt="" loading="lazy"
+                  referrerpolicy="no-referrer" onerror={() => markIconFailed(iconUrl)} />
+              {:else}
+                <span class={styles.thumbFallback} title="Не удалось загрузить иконку">{@html icon("music")}</span>
+              {/if}
+            {:else if hasIcons}
+              <span class={styles.thumbEmpty} aria-hidden="true"></span>
+            {/if}
             <div class={styles.cells}>
               {#each columns as col (col.key)}
                 <div class={styles.cell}>
@@ -212,6 +362,14 @@
               {/each}
             </div>
             <div class={styles.actions}>
+              {#if href}
+                <a class={styles.iconBtn} {href} target="_blank" rel="noopener noreferrer"
+                  data-col-open={index} aria-label="Открыть ссылку в браузере" title="Открыть в браузере">
+                  {@html icon("ext")}
+                </a>
+              {:else if hasLinks}
+                <span class={styles.linkEmpty} aria-hidden="true"></span>
+              {/if}
               {#if canReorder}
                 <button type="button" class={styles.iconBtn} data-col-up={index} disabled={index === 0}
                   aria-label="Переместить выше" title="Выше" onclick={() => moveRow(index, -1)}>
@@ -280,12 +438,19 @@
     {#if rows.length}
       <div class={styles.list} role="list">
         {#each rows as row, index (index)}
+          {@const href = rowUrl(row)}
           <div class={styles.cardItem} role="listitem" data-col-item={index}>
             <div class={styles.cardHead}>
               <span class={styles.cardTitle}>
                 {field.item_label || (field.type === "sequence" ? "Шаг" : "Элемент")} #{index + 1}
               </span>
               <div class={styles.actions}>
+                {#if href}
+                  <a class={styles.iconBtn} {href} target="_blank" rel="noopener noreferrer"
+                    data-col-open={index} aria-label="Открыть ссылку в браузере" title="Открыть в браузере">
+                    {@html icon("ext")}
+                  </a>
+                {/if}
                 {#if canReorder}
                   <button type="button" class={styles.iconBtn} data-col-up={index} disabled={index === 0}
                     aria-label="Переместить выше" title="Выше" onclick={() => moveRow(index, -1)}>
@@ -331,5 +496,31 @@
       {@html icon("plus")}
       {field.add_label || (field.type === "sequence" ? "Добавить шаг" : "Добавить запись")}
     </button>
+    {#if depth === 0}
+      <button
+        type="button"
+        class="btn sm ghost"
+        data-col-export={field.key}
+        disabled={!rows.length}
+        onclick={exportJson}
+      >
+        Экспорт JSON
+      </button>
+      <button
+        type="button"
+        class="btn sm ghost"
+        data-col-import={field.key}
+        onclick={() => importInput?.click()}
+      >
+        Импорт JSON
+      </button>
+      <input
+        bind:this={importInput}
+        type="file"
+        accept=".json,application/json"
+        hidden
+        onchange={handleImport}
+      />
+    {/if}
   </div>
 </div>

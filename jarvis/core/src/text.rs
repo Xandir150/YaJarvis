@@ -65,7 +65,22 @@ impl Engine {
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let iot_sound = Arc::new(std::sync::Mutex::new(None::<String>));
         let work = async {
+            if crate::hardware::has_battery() && crate::hardware::asks_battery(command) {
+                return tokio::task::spawn_blocking(crate::hardware::battery_status).await.map_err(|e| e.to_string());
+            }
+            if fastcmd::no_schedule_action(command) {
+                return Ok("Ничего не менял.".into());
+            }
+            if crate::bluetooth::asks_status(command) {
+                return Ok(crate::bluetooth::status_reply().await);
+            }
             if let Some(answer)=crate::multiroom::house::command_with_transcript(command, text).await{return Ok(answer)}
+            if let Some(answer) = crate::delayed::handle(command, &s.now()) {
+                return Ok(answer);
+            }
+            if let Some(answer) = self.tools.timers.as_ref().and_then(|tm| tm.missed_reply(command, &s.now())) {
+                return Ok(answer);
+            }
             if crate::music::is_set_current_track_as_alarm(command) {
                 return Ok(crate::music::set_current_track_as_default_alarm(
                     &self.music,
@@ -97,13 +112,6 @@ impl Engine {
             if let Some(question) = fastcmd::clarification(command) {
                 return Ok(question.into());
             }
-            if s.profiles.len() > 1
-                && let Some(target) = fastcmd::profile_switch_target(command)
-            {
-                return Ok(match self.tools.switch_profile(&target) {
-                    Ok(answer) | Err(answer) => answer,
-                });
-            }
             match self.host.command_outcome(command, skip_plugin.as_deref()).await {
                 crate::plugins::CommandOutcome::Handled(answer) => return Ok(answer),
                 crate::plugins::CommandOutcome::Passthrough => {
@@ -117,7 +125,7 @@ impl Engine {
                         rules::TEXT_RULES,
                         rules::BACKEND_RULES
                     );
-                    return crate::llm::ask_with_pool(
+                    return crate::tools::ASKED.scope(text.to_string(), crate::llm::ask_with_pool(
                         &self.host,
                         &s,
                         &p,
@@ -126,7 +134,7 @@ impl Engine {
                         &self.tools,
                         defs,
                         Some(&self.gemini_pool),
-                    )
+                    ))
                     .await;
                 }
                 crate::plugins::CommandOutcome::None => {}
@@ -156,7 +164,12 @@ impl Engine {
                         self.leds.flash_volume(lvl);
                         format!("Громкость {lvl}.")
                     }
-                    crate::speakervol::VolumeAction::Step(d) => {
+                    crate::speakervol::VolumeAction::Step(d) | crate::speakervol::VolumeAction::StationStep(d) => {
+                        if matches!(va, crate::speakervol::VolumeAction::Step(_))
+                            && let Some(step) = self.music.phone.volume_step(d).await {
+                            step.flash(&self.leds);
+                            return Ok(step.reply());
+                        }
                         let next = (crate::speakervol::speaker_volume().unwrap_or(5) + d).clamp(0, 10);
                         let _ = crate::speakervol::set_alice_volume(next);
                         self.leds.flash_volume(next);
@@ -176,7 +189,7 @@ impl Engine {
             if !s.standalone_no_alice
                 && let Some(command) = fastcmd::alice_skill_for_opts(
                     command,
-                    crate::music::allow_alice_music(&self.host.music_providers(), s.use_home("yandexmusic"), command),
+                    crate::music::allow_alice_music(&self.host.music_providers(), s.alice_music_enabled(), command),
                     !s.native_timers,
                 )
             {
@@ -196,7 +209,7 @@ impl Engine {
                 rules::TEXT_RULES,
                 rules::BACKEND_RULES
             );
-            crate::llm::ask_with_pool(
+            crate::tools::ASKED.scope(text.to_string(), crate::llm::ask_with_pool(
                 &self.host,
                 &s,
                 &p,
@@ -205,7 +218,7 @@ impl Engine {
                 &self.tools,
                 defs,
                 Some(&self.gemini_pool),
-            )
+            ))
             .await
         };
         let result = tokio::select! {

@@ -107,6 +107,8 @@ pub enum MusicDisplayStyle {
     Bars,
     /// Бегущая строка из названия текущего трека.
     Title,
+    /// Глаза или человечек реагируют на ритм музыки.
+    Eyes,
     /// Выключен — дисплей показывает часы.
     Off,
 }
@@ -135,7 +137,8 @@ pub struct LedSettings {
     /// Глазки на дисплее Миди, пока Джарвис слушает, думает и говорит.
     #[serde(default = "default_true")]
     pub eyes: bool,
-    /// Какие глаза: "small" — маленький человечек с ручками, "big" — большие глаза в крайних цифрах.
+    /// Какие глаза: "small" — маленький человечек с ручками, "big" — большие глаза в крайних цифрах,
+    /// "wave" — волна из тирешек вместо глаз, как в 0.10.39.
     #[serde(default = "default_eye_style")]
     pub eye_style: String,
     /// Джарвис может показывать настроение подсветкой (злой, добрый, похуист…).
@@ -144,6 +147,10 @@ pub struct LedSettings {
     /// Яркость часов и кольца по освещённости комнаты (датчик света Миди).
     #[serde(default = "default_true")]
     pub auto_brightness: bool,
+    /// Пока работает Алиса, кольцо под её музыку, громкость и смену трека рисует она сама,
+    /// а Джарвис показывает свой разговор и сигналы, на Миди ещё часы и эквалайзер. Иначе оба рисуют поверх друг друга.
+    #[serde(default = "default_true")]
+    pub alice_animations: bool,
 }
 
 impl LedSettings {
@@ -174,8 +181,11 @@ pub fn default_led() -> LedSettings {
         eye_style: default_eye_style(),
         moods: true,
         auto_brightness: true,
+        alice_animations: true,
     }
 }
+
+pub const EYE_STYLES: [&str; 3] = ["small", "big", "wave"];
 
 pub fn default_eye_style() -> String {
     "small".into()
@@ -506,6 +516,23 @@ fn is_zero(v: &i64) -> bool {
     *v == 0
 }
 
+/// По умолчанию всё выключено: нет устройств и нет сводки.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlarmPrep {
+    /// За сколько минут до будильника.
+    pub minutes: u16,
+    /// Свет и шторы Home Assistant.
+    pub devices: Vec<String>,
+    pub summary: bool,
+}
+
+impl Default for AlarmPrep {
+    fn default() -> Self {
+        Self { minutes: 15, devices: vec![], summary: false }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemorySettings {
@@ -611,6 +638,11 @@ pub fn batch_stt_model<'a>(engine: &str, configured: &'a str) -> &'a str {
 
 pub const DEFAULT_MUSIC_VOLUME: i64 = 50;
 fn default_music_volume() -> i64 { DEFAULT_MUSIC_VOLUME }
+pub const DEFAULT_ALICE_DUCK_DB: i64 = 14;
+/// Допустимая глубина приглушения музыки Алисы, дБ.
+pub const ALICE_DUCK_DB: (i64, i64) = (6, 30);
+fn default_alice_duck() -> bool { true }
+fn default_alice_duck_db() -> i64 { DEFAULT_ALICE_DUCK_DB }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -666,6 +698,9 @@ pub struct Settings {
     /// Перебивать ответ голосом: пока Джарвис говорит, в облако идёт настоящий микрофон, а не тишина.
     #[serde(default = "default_true")]
     pub voice_barge_in: bool,
+    /// Короткий нисходящий сигнал, когда Джарвис перестал слушать (тишина после ответа). По умолчанию выключен.
+    #[serde(default)]
+    pub end_chime: bool,
     pub wake_reply_enabled: bool,
     /// Отклик сразу вместе с кольцом, без короткой паузы на случай слитной фразы.
     pub wake_reply_instant: bool,
@@ -698,9 +733,19 @@ pub struct Settings {
     /// Gemini 4 Live уже добавлена в профили (одна миграция: если потом сняли галочку — не трогаем).
     pub gemini4_added: bool,
     pub speaker_room: String,
+    /// Свет и шторы перед будильником и сводка после него.
+    pub alarm_prep: AlarmPrep,
+    /// Сцена Home Assistant на двойное касание «Алисы»; пусто — слушать без слова активации.
+    pub double_tap_scene: String,
     pub volume: i64,
     #[serde(default = "default_music_volume")]
     pub music_volume: i64,
+    /// Приглушать музыку Алисы, пока идёт разговор с Джарвисом.
+    #[serde(default = "default_alice_duck")]
+    pub alice_duck: bool,
+    /// Насколько приглушать, дБ (ALICE_DUCK_DB).
+    #[serde(default = "default_alice_duck_db")]
+    pub alice_duck_db: i64,
     pub vol_scale: i64,
     pub lan_only: bool,
     pub home_via: String,
@@ -742,13 +787,21 @@ pub struct Settings {
     pub native_timers: bool,
     #[serde(default)]
     pub alarm_button_only: bool,
-    /// Основной источник музыки: id музыкального плагина. Пусто — выбрать подключённый сам.
+    /// Повторять невыключенный будильник ещё три раза; сильно опоздавший — не звонить, а сообщить.
+    #[serde(default)]
+    pub alarm_repeat: bool,
+    /// Ночное обслуживание: копия настроек на колонке, самопроверка, подъём упавших плагинов.
+    #[serde(default)]
+    pub maintenance: bool,
+    /// Основной источник музыки: id музыкального плагина или `"alice"` (Яндекс Музыка через Алису). Пусто — автоматически.
     #[serde(default)]
     pub music_source: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alarm_stream_url: String,
     pub offline_home_commands: bool,
     pub bio_enabled: bool,
+    /// Порог узнавания голоса по ассистентам, проценты. Нет записи — 81,5.
+    pub bio_thresholds: std::collections::BTreeMap<String, f64>,
     pub counteractivation_enabled: bool,
     /// Голоса из каталога Gemini 4, отмеченные сердечком: показываются в выборе голоса профиля.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -839,6 +892,7 @@ impl Default for Settings {
             wake_enabled: true,
             wake_interrupt: true,
             voice_barge_in: true,
+            end_chime: false,
             wake_reply_enabled: true,
             wake_reply_instant: false,
             wake_reply_sound: "voice".into(),
@@ -861,8 +915,12 @@ impl Default for Settings {
             place_moved: false,
             gemini4_added: false,
             speaker_room: String::new(),
+            double_tap_scene: String::new(),
+            alarm_prep: AlarmPrep::default(),
             volume: 40,
             music_volume: DEFAULT_MUSIC_VOLUME,
+            alice_duck: true,
+            alice_duck_db: DEFAULT_ALICE_DUCK_DB,
             vol_scale: 0,
             lan_only: true,
             home_via: "alice".into(),
@@ -883,10 +941,13 @@ impl Default for Settings {
             local_domain: String::new(),
             native_timers: true,
             alarm_button_only: false,
+            alarm_repeat: false,
+            maintenance: false,
             music_source: String::new(),
             alarm_stream_url: String::new(),
             offline_home_commands: false,
             bio_enabled: false,
+            bio_thresholds: Default::default(),
             counteractivation_enabled: false,
             gemini_voice_likes: Vec::new(),
             led: default_led(),
@@ -1054,6 +1115,11 @@ impl Settings {
         l
     }
 
+    /// Кольцо, громкость и смену трека показывает Алиса, когда она запущена.
+    pub fn alice_draws(&self) -> bool {
+        self.led.alice_animations && !self.standalone_no_alice
+    }
+
     /// Подсветка активного ассистента с общим выключателем.
     pub fn led_for(&self) -> LedSettings {
         let tz = jiff::tz::TimeZone::get(&self.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
@@ -1107,6 +1173,17 @@ impl Settings {
             return self.home_via != "jarvis";
         }
         true
+    }
+
+    pub fn alice_music_enabled(&self) -> bool {
+        if self.standalone_no_alice {
+            return false;
+        }
+        match self.music_source.trim() {
+            "alice" => true,
+            "" => self.use_home("yandexmusic"),
+            _ => false,
+        }
     }
 
     pub fn home_use_state(&self) -> BTreeMap<String, bool> {
@@ -1647,6 +1724,18 @@ mod tests {
     }
 
     #[test]
+    fn alice_duck_defaults_for_old_settings() {
+        let s: Settings = serde_json::from_str(r#"{"volume":40,"music_volume":30}"#).unwrap();
+        assert!(s.alice_duck);
+        assert_eq!(s.alice_duck_db, 14);
+        let s: Settings = serde_json::from_str(r#"{"alice_duck":false,"alice_duck_db":20}"#).unwrap();
+        assert!(!s.alice_duck);
+        assert_eq!(s.alice_duck_db, 20);
+        let d = Settings::default();
+        assert!(d.alice_duck && d.alice_duck_db == DEFAULT_ALICE_DUCK_DB);
+    }
+
+    #[test]
     fn raises_ai_mic_boost_to_minimum() {
         let mut s: Settings = serde_json::from_str(r#"{"mic_boost_db":0}"#).unwrap();
         assert!(migrate(&mut s));
@@ -1852,6 +1941,24 @@ mod tests {
         s.profiles[0].gemini_agent_id = "deep-research-pro-preview-12-2025".into();
         s.normalize();
         assert_eq!(s.profiles[0].gemini_agent_id, "gemini-3.8-flash");
+    }
+
+    #[test]
+    fn alice_music_enabled_follows_music_source_and_standalone() {
+        let mut s = Settings::default();
+        assert!(s.alice_music_enabled());
+        s.home_use.insert("yandexmusic".into(), false);
+        assert!(!s.alice_music_enabled());
+        s.music_source = "alice".into();
+        assert!(s.alice_music_enabled());
+        s.standalone_no_alice = true;
+        assert!(!s.alice_music_enabled());
+        s.standalone_no_alice = false;
+        s.home_use.insert("yandexmusic".into(), true);
+        s.music_source = "youtube".into();
+        assert!(!s.alice_music_enabled());
+        s.music_source.clear();
+        assert!(s.alice_music_enabled());
     }
 }
 

@@ -7,6 +7,7 @@ pub mod wake_access;
 pub mod coresvc;
 pub mod install;
 mod builtin;
+pub mod bridge;
 mod process;
 mod official;
 pub(crate) mod modules;
@@ -30,7 +31,8 @@ use std::{
     time::Duration,
 };
 
-pub const PLUGIN_API: i64 = 1;
+/// Новейший протокол Rust-плагинов: 1 — запрос-ответ, 2 — двусторонний RPC (0.11.2+).
+pub const PLUGIN_API: i64 = 2;
 
 pub fn compiled_modules() -> Vec<String> { modules::manifests().into_iter().map(|m|m.id).collect() }
 
@@ -75,6 +77,7 @@ pub fn categories_json() -> Value {
 /// Инструменты ядра: плагин не может их подменить.
 pub const CORE_TOOLS: &[&str] = &[
     "smart_home", "play_music", "music_control", "alice_command", "recall_conversation", "edit_memory",
+    // Старое имя остаётся зарезервированным для запросов из уже открытых сессий.
     "switch_profile", "review_current_wake",
     "home_assistant", "xiaomi_home", "smart_life",
 ];
@@ -118,6 +121,14 @@ pub struct Setting {
     pub max_items: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unit: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
 }
@@ -163,6 +174,28 @@ fn validate_settings(fields: &[Setting], depth: usize) -> Result<(), String> {
                 }
             }
             "select" => {}
+            "range" => {
+                if let Some(lo) = s.min
+                    && !lo.is_finite()
+                {
+                    return Err(format!("settings: «{}»: некорректный min", s.key));
+                }
+                if let Some(hi) = s.max
+                    && !hi.is_finite()
+                {
+                    return Err(format!("settings: «{}»: некорректный max", s.key));
+                }
+                if let (Some(lo), Some(hi)) = (s.min, s.max)
+                    && hi <= lo
+                {
+                    return Err(format!("settings: «{}»: max должен быть больше min", s.key));
+                }
+                if let Some(st) = s.step
+                    && (!st.is_finite() || st <= 0.0)
+                {
+                    return Err(format!("settings: «{}»: step должен быть > 0", s.key));
+                }
+            }
             kind if is_collection_kind(kind) => {
                 if depth >= MAX_SETTING_DEPTH {
                     return Err(format!(
@@ -228,6 +261,24 @@ fn validate_setting_value(s: &Setting, v: &Value, depth: usize) -> Result<Value,
                 Ok(v.clone())
             } else {
                 Err(format!("«{}»: ожидается число", setting_title(s)))
+            }
+        }
+        "range" => {
+            let num = v
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("«{}»: ожидается число", setting_title(s)))?;
+            let mut clamped = num;
+            if let Some(lo) = s.min {
+                clamped = clamped.max(lo);
+            }
+            if let Some(hi) = s.max {
+                clamped = clamped.min(hi);
+            }
+            if clamped.fract() == 0.0 {
+                Ok(json!(clamped as i64))
+            } else {
+                Ok(json!(clamped))
             }
         }
         kind if is_collection_kind(kind) => {
@@ -342,6 +393,76 @@ pub struct Manifest {
     /// самому ядру он не доверяется.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tls_roots: Vec<String>,
+}
+
+/// Сколько сетевые плагины ждут сеть после включения. Дальше запускаются как есть.
+const NETWORK_WAIT: Duration = Duration::from_secs(60);
+
+/// Lua не отличает пустой список от пустого объекта: `required = {}` приходит как `{}`. Gemini из-за
+/// одного такого инструмента отклоняет весь разговор («value at top-level must be a list»), поэтому
+/// схемы плагинов приводим в порядок до отправки.
+fn tidy_schema(schema: &mut Value) {
+    let Some(map) = schema.as_object_mut() else { return };
+    map.retain(|key, value| match key.as_str() {
+        "required" => value.is_array(),
+        "enum" | "anyOf" | "oneOf" | "allOf" | "prefixItems" => value.as_array().is_some_and(|list| !list.is_empty()),
+        _ => true,
+    });
+    for (key, value) in map.iter_mut() {
+        match key.as_str() {
+            "properties" | "$defs" | "definitions" | "patternProperties" => {
+                if !value.is_object() {
+                    *value = json!({});
+                }
+                value.as_object_mut().into_iter().flat_map(|m| m.values_mut()).for_each(tidy_schema);
+            }
+            "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
+                value.as_array_mut().into_iter().flatten().for_each(tidy_schema);
+            }
+            "items" | "additionalProperties" | "not" => tidy_schema(value),
+            _ => {}
+        }
+    }
+}
+
+/// Своя иконка плагина (#146) не больше этого.
+pub const ICON_MAX: usize = 16 * 1024;
+
+/// `icon` указывает на свой SVG в корне пакета: `имя.svg` (латиница, цифры, `-`, `_`).
+pub fn icon_file(icon: &str) -> bool {
+    icon.strip_suffix(".svg").is_some_and(|stem| {
+        (1..=32).contains(&stem.len()) && stem.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    })
+}
+
+/// SVG без активного содержимого: без скриптов, обработчиков событий, вложенного HTML и внешних ссылок.
+pub fn safe_svg(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else { return false };
+    let low = text.to_ascii_lowercase();
+    let head = low.trim_start_matches('\u{feff}').trim_start();
+    if !(head.starts_with("<svg") || head.starts_with("<?xml")) || !low.contains("<svg") {
+        return false;
+    }
+    const BANNED: &[&str] = &[
+        "<script", "javascript:", "<foreignobject", "<iframe", "<object", "<embed", "<!entity", "<!doctype",
+        "href=\"http", "href='http", "href=\"//", "href='//", "url(http", "url(//", "url(\"http", "url('http", "@import",
+    ];
+    if BANNED.iter().any(|b| low.contains(b)) {
+        return false;
+    }
+    // Обработчики событий: on<буквы>= после пробела.
+    let b = low.as_bytes();
+    for i in 1..b.len().saturating_sub(2) {
+        if b[i - 1].is_ascii_whitespace() && b[i] == b'o' && b[i + 1] == b'n' {
+            let rest = &b[i + 2..];
+            let letters = rest.iter().take_while(|c| c.is_ascii_lowercase()).count();
+            let after = rest[letters..].iter().find(|c| !c.is_ascii_whitespace());
+            if letters > 0 && after == Some(&b'=') {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Корни, которые плагин может запросить в tls_roots.
@@ -488,15 +609,23 @@ impl Manifest {
         {
             return Err("Для этого подключения требуется официальный плагин".into());
         }
+        if self.icon.ends_with(".svg") && !icon_file(&self.icon) {
+            return Err("icon: имя встроенной иконки или свой файл вида icon.svg в корне пакета".into());
+        }
         if self.main.is_empty() || self.main.contains("..") || self.main.starts_with('/') || self.main.contains('\\') {
             return Err("main плагина — имя файла внутри архива".into());
         }
         if self.kind == "rust" && (!cfg!(any(target_os = "linux", target_os = "android")) || self.arch != arch()
-            || self.api != PLUGIN_API || self.main.contains('/')
+            || !(1..=PLUGIN_API).contains(&self.api) || self.main.contains('/')
             || matches!(self.main.as_str(), "data" | "data.json" | "plugin.json" | ".")
             || !self.main.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)))
         {
-            return Err("Для Rust-пакета нужны подходящая архитектура, api: 1 и имя бинарника в корне ZIP".into());
+            return Err("Для Rust-пакета нужны подходящая архитектура, api: 1 или 2 и имя бинарника в корне ZIP".into());
+        }
+        if self.provides("realtime")
+            && (self.kind != "rust" || self.api != 2 || crate::plugin_voice::RESERVED.contains(&self.id.as_str()))
+        {
+            return Err("Realtime-провайдер — Rust-плагин с api: 2 и собственным id".into());
         }
         if self.kind == "module" && (self.id != self.main || self.provides != [self.main.clone()]) {
             return Err("Манифест встроенного модуля должен указывать его собственные id, main и provides".into());
@@ -651,6 +780,29 @@ impl Runtime {
             Runtime::Lua(n) => n.call_tool(name, args).await,
         }
     }
+    /// Инструмент со структурным ответом для другого плагина. `ctx`: `{caller, request_id}`.
+    /// None — у этого исполнителя такого инструмента нет.
+    pub async fn call_tool_value(
+        &self,
+        name: &str,
+        args: Value,
+        ctx: Value,
+        timeout: Duration,
+    ) -> Option<Result<Value, bridge::CallError>> {
+        if !self.tools().iter().any(|t| t["name"] == name) {
+            return None;
+        }
+        let params = json!({"name": name, "arguments": args.clone(), "caller": ctx["caller"], "request_id": ctx["request_id"]});
+        let out = match self {
+            Runtime::Builtin(_) | Runtime::Official(_) => return None,
+            Runtime::Process(n) => n.request("tool", params, timeout).await,
+            #[cfg(feature = "native-plugins")]
+            Runtime::Native(n) => n.request("tool", params, timeout).await,
+            #[cfg(feature = "lua")]
+            Runtime::Lua(n) => n.call_tool_ctx(name, args, ctx, timeout).await,
+        };
+        Some(out.map_err(bridge::CallError::from_runtime))
+    }
     pub async fn command_outcome(&self, text: &str) -> CommandOutcome {
         match self {
             Runtime::Builtin(_) | Runtime::Official(_) => CommandOutcome::None,
@@ -674,10 +826,19 @@ impl Runtime {
     }
     /// Как command_outcome, плюс `state` из ответа: музыкальный плагин сообщает, что включил сам (#58).
     pub async fn command_outcome_state(&self, text: &str) -> (CommandOutcome, Option<Value>) {
+        self.command_outcome_state_with_speaker(text, None).await
+    }
+    pub async fn command_outcome_state_with_speaker(
+        &self,
+        text: &str,
+        speaker: Option<&crate::bio::SpeakerMatch>,
+    ) -> (CommandOutcome, Option<Value>) {
         let raw = match self {
             Runtime::Process(n) => n.request("command", command_text(text).into(), Duration::from_secs(2)).await.ok(),
             #[cfg(feature = "native-plugins")]
             Runtime::Native(n) => n.request("command", command_text(text).into(), Duration::from_secs(2)).await.ok(),
+            #[cfg(feature = "lua")]
+            Runtime::Lua(n) => return (n.command_outcome_with_speaker(text, speaker).await, None),
             _ => return (self.command_outcome(text).await, None),
         };
         match raw {
@@ -690,7 +851,8 @@ impl Runtime {
     }
     pub fn configure(&self, settings: Map<String, Value>) {
         match self {
-            Runtime::Builtin(_) | Runtime::Official(_) => {},
+            Runtime::Builtin(_) => {},
+            Runtime::Official(n) => n.configure(settings),
             Runtime::Process(n) => n.configure(settings),
             #[cfg(feature = "native-plugins")]
             Runtime::Native(n) => n.configure(settings),
@@ -864,6 +1026,16 @@ pub struct Host {
     pub(crate) wake_access_active: AtomicBool,
     self_weak: std::sync::OnceLock<std::sync::Weak<Host>>,
     builtins: Mutex<BTreeMap<String, Arc<builtin::Builtin>>>,
+    yandex_accounts: Mutex<Option<Value>>,
+}
+
+/// Аккаунты Яндекс Музыки, как их видит плагин.
+pub enum YandexAccounts {
+    Known(Value),
+    /// Плагин занят (например, грузит трек), а список ещё ни разу не приходил.
+    Busy,
+    /// Плагина нет или его версия хранит один вход в настройках.
+    Single,
 }
 
 pub fn arch() -> &'static str {
@@ -908,9 +1080,34 @@ impl Host {
             wake_access_active: AtomicBool::new(false),
             self_weak: std::sync::OnceLock::new(),
             builtins: Mutex::default(),
+            yandex_accounts: Mutex::default(),
         });
         let _ = host.self_weak.set(Arc::downgrade(&host));
         host
+    }
+
+    /// Lua-плагин выполняет запросы по одному. Пока он занят, отдаём прошлый список —
+    /// панель и начало разговора не ждут загрузку трека.
+    pub async fn yandex_accounts(&self, wait: Duration) -> YandexAccounts {
+        let Some(plugin) = self.music_provider("yandex-music") else { return YandexAccounts::Single };
+        let request = plugin.runtime.request("music", json!({"op": "accounts_list", "args": {}}), Duration::from_secs(10));
+        match tokio::time::timeout(wait, request).await {
+            Ok(Ok(reply)) if reply["value"]["accounts"].is_array() => {
+                let list = reply["value"].clone();
+                *self.yandex_accounts.lock().unwrap() = Some(list.clone());
+                YandexAccounts::Known(list)
+            }
+            Ok(Err(error)) if error.contains("занят") => self.last_yandex_accounts(),
+            Err(_) => self.last_yandex_accounts(),
+            Ok(_) => {
+                *self.yandex_accounts.lock().unwrap() = None;
+                YandexAccounts::Single
+            }
+        }
+    }
+
+    pub(super) fn last_yandex_accounts(&self) -> YandexAccounts {
+        self.yandex_accounts.lock().unwrap().clone().map_or(YandexAccounts::Busy, YandexAccounts::Known)
     }
 
     fn builtin_provider(&self, id: &str) -> Result<Runtime, String> {
@@ -958,6 +1155,51 @@ impl Host {
 
     /// Прочитать установленные плагины и запустить включённые.
     pub async fn load(self: &Arc<Self>) {
+        for id in self.scan() {
+            self.start(&id).await;
+        }
+    }
+
+    /// То же при включении колонки. Wi-Fi и часы появляются позже ядра, и плагины, которые сразу идут в
+    /// интернет, падали с ошибкой или просили войти заново (#211). Такие запускаем, когда появится сеть.
+    pub async fn load_at_boot(self: &Arc<Self>) {
+        let mut waiting = vec![];
+        for id in self.scan() {
+            if !crate::net::ready() && self.needs_network(&id) {
+                if let Some(p) = self.inner.lock().unwrap().plugins.get_mut(&id) {
+                    p.err = "запустится, когда появится сеть".into();
+                }
+                waiting.push(id);
+            } else {
+                self.start(&id).await;
+            }
+        }
+        if waiting.is_empty() {
+            return;
+        }
+        log::info!("плагины: ждут сеть: {}", waiting.join(", "));
+        let host = self.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            while !crate::net::ready() && started.elapsed() < NETWORK_WAIT {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let _operation = host.install_lock.lock().await;
+            for id in waiting {
+                // Пока ждали, плагин могли выключить, удалить или включить руками.
+                if host.fallen().contains(&id) {
+                    host.start(&id).await;
+                }
+            }
+        });
+    }
+
+    fn needs_network(&self, id: &str) -> bool {
+        self.inner.lock().unwrap().plugins.get(id).is_some_and(|p| p.manifest.permissions.iter().any(|x| x == "network"))
+    }
+
+    /// Прочитать установленные плагины; вернуть те, что пора запустить.
+    fn scan(self: &Arc<Self>) -> Vec<String> {
         let state: BTreeMap<String, Option<PluginState>> =
             std::fs::read(self.state_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let builtins = modules::manifests();
@@ -1057,9 +1299,7 @@ impl Host {
             self.save(&g);
             self.sync_wake_training(&g);
         }
-        for id in to_start {
-            self.start(&id).await;
-        }
+        to_start
     }
 
     pub async fn start(self: &Arc<Self>, id: &str) {
@@ -1077,7 +1317,7 @@ impl Host {
         let res: Result<Runtime, String> = match m.kind.as_str() {
             "rust" if modules::built_in(&m.id) => {
                 if self.official(id) {
-                    official::Official::start(m.clone(), &dir, Arc::downgrade(self)).await.map(Runtime::Official)
+                    official::Official::start(m.clone(), &dir, Arc::downgrade(self), settings).await.map(Runtime::Official)
                 } else {
                     Err("Это имя зарезервировано для официального плагина".into())
                 }
@@ -1090,10 +1330,10 @@ impl Host {
                 if let Some(entry) = custom {
                     native_addon::Native::start(entry, &m, self, id, dir, settings).map(|n| Runtime::Native(Arc::new(n)))
                 } else {
-                    Err("?????????? ????? ?? ???????????? ????????".into())
+                    Err("Эта сборка не включает встроенный модуль".into())
                 }
                 #[cfg(not(feature = "native-plugins"))]
-                Err("?????????? ????? ?? ???????????? ????????".into())
+                Err("Эта сборка не включает встроенный модуль".into())
             },
             #[cfg(feature = "lua")]
             "lua" if modules::official_lua_service(&m.id) && !self.official(id) => {
@@ -1121,6 +1361,39 @@ impl Host {
             }
         }
         self.sync_wake_training(&g);
+    }
+
+    /// Ночное обслуживание: поднять включённые, но не работающие плагины и убрать недокачанные архивы.
+    /// Возвращает поднятые и так и не поднявшиеся.
+    pub async fn night_care(self: &Arc<Self>) -> (Vec<String>, Vec<String>) {
+        let _operation = self.install_lock.lock().await;
+        for entry in std::fs::read_dir(self.dir()).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().ends_with(".dl.zip") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let (mut revived, mut dead) = (Vec::new(), Vec::new());
+        for id in self.fallen() {
+            self.stop(&id).await;
+            self.start(&id).await;
+            if self.fallen().contains(&id) { dead.push(id) } else { revived.push(id) }
+        }
+        (revived, dead)
+    }
+
+    /// Включённые плагины, которые должны работать, но не работают.
+    fn fallen(&self) -> Vec<String> {
+        let g = self.inner.lock().unwrap();
+        g.plugins
+            .iter()
+            .filter(|(id, p)| {
+                g.state.get(*id).is_some_and(|s| s.enabled)
+                    && !p.manifest.needs_newer_core()
+                    && !p.err.starts_with("плагин повреждён")
+                    && !p.rt.as_ref().is_some_and(Runtime::running)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     pub async fn stop(&self, id: &str) {
@@ -1216,6 +1489,53 @@ impl Host {
         self.inner.lock().unwrap().plugins.get(id)
             .and_then(|plugin| plugin.rt.as_ref())
             .is_some_and(Runtime::supports_tts)
+    }
+
+    /// Своя SVG-иконка установленного плагина, если она есть и безопасна.
+    pub fn icon_svg(&self, id: &str) -> Option<Vec<u8>> {
+        let (dir, icon) = {
+            let g = self.inner.lock().unwrap();
+            let p = g.plugins.get(id)?;
+            (p.dir.clone(), p.manifest.icon.clone())
+        };
+        if !icon_file(&icon) {
+            return None;
+        }
+        let path = dir.join(&icon);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > ICON_MAX as u64 {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        safe_svg(&bytes).then_some(bytes)
+    }
+
+    /// Запущенный плагин-провайдер Realtime (#137).
+    pub fn realtime_provider(&self, id: &str) -> Result<Runtime, String> {
+        let g = self.inner.lock().unwrap();
+        let p = g.plugins.get(id).ok_or_else(|| format!("Плагин «{id}» не установлен"))?;
+        if !p.manifest.provides("realtime") {
+            return Err(format!("Плагин «{}» не умеет Realtime", p.manifest.name));
+        }
+        p.rt.clone()
+            .filter(Runtime::running)
+            .ok_or_else(|| format!("Включите плагин «{}» в «Плагинах»", p.manifest.name))
+    }
+
+    pub fn supports_realtime(&self, id: &str) -> bool {
+        self.realtime_provider(id).is_ok()
+    }
+
+    /// Установленные Realtime-провайдеры для выбора движка (и выключенные: профиль их помнит).
+    pub fn realtime_plugins(&self) -> Vec<Value> {
+        let installed = self.inner.lock().unwrap();
+        installed.plugins.values().filter(|plugin| plugin.manifest.provides("realtime"))
+            .map(|plugin| json!({
+                "id": plugin.manifest.id,
+                "name": plugin.manifest.name,
+                "running": plugin.rt.as_ref().is_some_and(Runtime::running),
+            }))
+            .collect()
     }
 
     pub fn text_plugins(&self) -> Vec<Value> {
@@ -1379,7 +1699,8 @@ impl Host {
         let mut seen = std::collections::HashSet::new();
         let mut out = vec![];
         for rt in running {
-            for t in rt.tools() {
+            for mut t in rt.tools() {
+                tidy_schema(&mut t["parameters"]);
                 let name = t.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                 if !name.is_empty() && seen.insert(name) {
                     out.push(t);
@@ -1417,6 +1738,15 @@ impl Host {
         text: &str,
         skip_id: Option<&str>,
     ) -> (CommandOutcome, Option<(String, Option<Value>)>) {
+        self.command_outcome_detail_with_speaker(text, skip_id, None).await
+    }
+
+    pub async fn command_outcome_detail_with_speaker(
+        &self,
+        text: &str,
+        skip_id: Option<&str>,
+        speaker: Option<&crate::bio::SpeakerMatch>,
+    ) -> (CommandOutcome, Option<(String, Option<Value>)>) {
         let running: Vec<(String, Runtime)> = {
             let g = self.inner.lock().unwrap();
             g.plugins
@@ -1426,7 +1756,10 @@ impl Host {
         };
         let mut passthrough = false;
         for (id, rt) in running {
-            match rt.command_outcome_state(text).await {
+            let request = if id == "weather" {
+                crate::fastcmd::home_weather(text).unwrap_or(text)
+            } else { text };
+            match rt.command_outcome_state_with_speaker(request, speaker).await {
                 (CommandOutcome::Handled(a), state) => {
                     if id == "weather" {
                         crate::led::show_weather_text(&a);
@@ -1551,6 +1884,10 @@ impl Host {
                     continue;
                 }
                 if is_collection_kind(&s.kind) {
+                    updates.push((s.key.clone(), Some(validate_setting_value(s, v, 0)?)));
+                    continue;
+                }
+                if s.kind == "range" {
                     updates.push((s.key.clone(), Some(validate_setting_value(s, v, 0)?)));
                     continue;
                 }
@@ -1773,6 +2110,43 @@ pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn empty_lua_lists_do_not_break_tool_schemas() {
+        let mut schema = json!({"type":"object","required":{},"properties":{
+            "required":{"type":"string","enum":{}},
+            "kind":{"type":"string","enum":["a","b"]},
+            "list":{"type":"array","items":{"type":"object","properties":[],"required":{}}}
+        },"anyOf":[]});
+        tidy_schema(&mut schema);
+        assert_eq!(schema, json!({"type":"object","properties":{
+            "required":{"type":"string"},
+            "kind":{"type":"string","enum":["a","b"]},
+            "list":{"type":"array","items":{"type":"object","properties":{}}}
+        }}));
+        let good = json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"],"additionalProperties":false});
+        let mut same = good.clone();
+        tidy_schema(&mut same);
+        assert_eq!(same, good);
+    }
+
+    #[test]
+    fn plugin_svg_icons_are_names_in_root_and_inert() {
+        assert!(icon_file("icon.svg") && icon_file("tree-lights_2.svg"));
+        assert!(!icon_file("../icon.svg") && !icon_file("Icon.svg") && !icon_file(".svg") && !icon_file("bolt"));
+        let ok = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 2l3 7h-6z"/></svg>"#;
+        assert!(safe_svg(ok));
+        assert!(safe_svg(b"<?xml version=\"1.0\"?>\n<svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"4\" fill=\"none\" stroke-width=\"1.5\"/></svg>"));
+        for bad in [
+            &b"<svg><script>alert(1)</script></svg>"[..],
+            b"<svg onload=\"alert(1)\"></svg>",
+            b"<svg><a href=\"javascript:alert(1)\">x</a></svg>",
+            b"<svg><image href=\"https://evil.example/x.png\"/></svg>",
+            b"<svg><foreignObject><div/></foreignObject></svg>",
+            b"<html><svg/></html>",
+        ] {
+            assert!(!safe_svg(bad), "{}", String::from_utf8_lossy(bad));
+        }
+    }
     use super::*;
 
     #[test]

@@ -16,6 +16,9 @@ pub trait Session: Send + Sync {
     fn handles_commands(&self)->bool{false}
     /// Кадр микрофона, 16 кГц.
     fn feed(&self, pcm: &[i16]);
+    /// В ближайших `samples` отсчётах может звучать наш отклик или хвост слова активации:
+    /// сами по себе они не начинают фразу. Важно только движкам со своим поиском речи.
+    fn expect_reply_echo(&self, _samples: usize) {}
     /// Голос модели (забрать один раз); канал закрывается, когда разговор оборвался.
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>>;
     /// Частота голоса модели.
@@ -344,9 +347,22 @@ impl Dialog {
 
     /// Завершённая расшифровка текущей пользовательской реплики от провайдера.
     pub fn on_user_final(&self, d: &str) {
+        self.finish_transcript(d, false);
+    }
+
+    /// GPT-Live может подтвердить текст уже после начала ответа. В этом
+    /// случае правим текст, сохраняя исходные границы записи и время речи.
+    pub fn on_streamed_user_final(&self, d: &str) {
+        self.finish_transcript(d, true);
+    }
+
+    fn finish_transcript(&self, d: &str, streamed: bool) {
         let mut st = self.st.lock().unwrap();
         let now = Instant::now();
-        self.begin_user_fragment(&mut st, now);
+        let correcting = streamed && st.turn != 0 && !st.user_finalized && !st.turn_user.is_empty();
+        if !correcting {
+            self.begin_user_fragment(&mut st, now);
+        }
         let d_trim = d.trim();
         if !d_trim.is_empty() {
             if st.finalized_len > st.turn_user.len() {
@@ -363,7 +379,11 @@ impl Dialog {
             st.finalized_len = st.turn_user.len();
         }
         st.user_finalized = true;
-        self.finish_user_fragment(&mut st, now);
+        if correcting {
+            self.journal.update(st.turn, |t| t.text = st.turn_user.trim().to_owned());
+        } else {
+            self.finish_user_fragment(&mut st, now);
+        }
     }
 
     pub fn user_finalized(&self) -> bool {
@@ -875,6 +895,26 @@ mod tests {
         d.on_bot(" Музыке.");
         d.finish_turn("");
         assert_eq!(j.history()[0].answer, "Секунду, запускаю трек на Яндекс Музыке. Включил (Яндекс Музыка): рисунки.");
+    }
+
+    #[test]
+    fn live_confirmation_after_voice_corrects_the_same_turn() {
+        let d = Dialog::new(Arc::new(Journal::default()), "chatgpt", "gpt-live");
+        d.on_user("вклю");
+        d.on_user("чи свет");
+        let (id, _, _) = d.utterance();
+        let end = d.st.lock().unwrap().user_end;
+        d.on_bot("Включаю.");
+        d.st.lock().unwrap().turn_bot_t0 = Some(Instant::now() - Duration::from_secs(2));
+        d.on_streamed_user_final("Включи свет.");
+        assert!(d.user_finalized());
+        assert_eq!(d.utterance().0, id);
+        assert_eq!(d.utterance().1, "Включи свет.");
+        assert_eq!(d.st.lock().unwrap().user_end, end);
+        assert_eq!(d.user_turns(), 1);
+        d.on_user("следующая просьба");
+        assert_ne!(d.utterance().0, id);
+        assert!(!d.user_finalized());
     }
 
     #[test]

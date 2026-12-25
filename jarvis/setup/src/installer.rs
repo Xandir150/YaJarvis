@@ -672,6 +672,42 @@ async fn uninstall(State(app): State<App>, Json(input): Json<Address>) -> Respon
     })
 }
 
+/// С `-p` busybox проверяет только свой pid-файл. Без него запуск отказывает, если на колонке уже
+/// работает любой другой скрипт `/bin/sh`, и удаление не начинается.
+const UNINSTALL_RUN: &str = "rm -f /tmp/jarvisd-uninstall.pid; start-stop-daemon -S -b -m -p /tmp/jarvisd-uninstall.pid -x /bin/sh -- /data/opt/jarvisd/jarvisd.sh uninstall";
+const UNINSTALL_PROBE: &str = "cat /proc/sys/kernel/random/boot_id; if [ -e /data/opt/jarvisd/jarvisd ] || [ -e /data/opt/jarvisd/jarvisd.sh ]; then echo present; else echo gone; fi";
+
+#[derive(Debug, PartialEq)]
+enum Uninstall {
+    Wait,
+    Done,
+    Failed,
+}
+
+fn uninstall_step(before: &str, now: Option<&str>) -> Uninstall {
+    let parse = |s: &str| {
+        let mut lines = s.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty());
+        Some((lines.next()?, lines.next()?))
+    };
+    match (parse(before), now.and_then(parse)) {
+        (_, Some((_, state))) if state == "gone" => Uninstall::Done,
+        (Some((old, _)), Some((boot, state))) if state == "present" && boot != old => Uninstall::Failed,
+        _ => Uninstall::Wait,
+    }
+}
+
+#[test]
+fn uninstall_is_reported_only_after_files_are_gone() {
+    let before = "boot-a\npresent";
+    assert_eq!(uninstall_step(before, None), Uninstall::Wait);
+    assert_eq!(uninstall_step(before, Some("boot-a\r\npresent")), Uninstall::Wait);
+    assert_eq!(uninstall_step(before, Some("boot-a\ngone")), Uninstall::Done);
+    assert_eq!(uninstall_step(before, Some("boot-b\ngone")), Uninstall::Done);
+    assert_eq!(uninstall_step(before, Some("boot-b\npresent")), Uninstall::Failed);
+    assert_eq!(uninstall_step(before, Some("")), Uninstall::Wait);
+    assert!(UNINSTALL_RUN.contains(" -p "));
+}
+
 async fn inspect_backup(State(app): State<App>, body: Bytes) -> Response {
     let parsed = tokio::task::spawn_blocking(move || parse_and_verify_backup(&body))
         .await
