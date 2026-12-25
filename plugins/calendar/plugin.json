@@ -1,0 +1,42 @@
+{
+  "id": "calendar",
+  "name": "Календарь",
+  "version": "1.0.0",
+  "description": "«Что у меня сегодня?», «Когда следующая встреча?». Google, Outlook, iCloud и другие календари по ссылке iCal, только чтение.",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "productivity",
+  "icon": "icon.svg",
+  "provides": ["tools", "commands"],
+  "permissions": ["tools", "commands", "network", "timers"],
+  "network_allow": [
+    "calendar.google.com",
+    "outlook.live.com",
+    "outlook.office365.com",
+    "outlook.office.com",
+    "*.icloud.com",
+    "calendar.yandex.ru",
+    "calendar.yandex.com",
+    "calendar.mail.ru",
+    "calendar.proton.me",
+    "user.fm",
+    "192.168.0.0/16",
+    "172.16.0.0/12",
+    "10.0.0.0/8"
+  ],
+  "min_core": "0.11.2",
+  "settings": [
+    {
+      "key": "url",
+      "label": "Ссылка на календарь (iCal)",
+      "type": "password",
+      "hint": "Секретная ссылка iCal, по ней видны все события. Google (с компьютера): настройки своего календаря → «Интеграция календаря» → «Закрытый адрес в формате iCal». Outlook.com: «Общие календари» → «Опубликовать» → ссылка ICS. iCloud: «Открытый календарь» → «Копировать»."
+    },
+    { "key": "url2", "label": "Второй календарь", "type": "password", "section": "Ещё календари" },
+    { "key": "url3", "label": "Третий календарь", "type": "password", "section": "Ещё календари" }
+  ],
+  "actions": [
+    { "id": "check", "label": "Проверить" }
+  ]
+}

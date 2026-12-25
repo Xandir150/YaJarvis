@@ -851,6 +851,121 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Сервер с календарями для теста плагина «Календарь».
+    async fn calendar_server() -> String {
+        use axum::{Router, http::StatusCode, routing::get};
+        const ICS: &str = include_str!("testdata/calendar.ics");
+        fn big(events: usize) -> String {
+            let mut out = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n");
+            for i in 0..events {
+                out.push_str(&format!("BEGIN:VEVENT\r\nUID:big-{i}\r\nSUMMARY:Событие номер {i} с длинным названием для объёма\r\n\
+                    DTSTART:2027{:02}{:02}T{:02}0000Z\r\nDESCRIPTION:{}\r\n {}\r\nEND:VEVENT\r\n",
+                    4 + i % 6, 1 + i % 28, i % 24, "x".repeat(70), "y".repeat(70)));
+            }
+            out + "END:VCALENDAR\r\n"
+        }
+        let app = Router::new()
+            .route("/secret-token/cal.ics", get(|| async { format!("\u{feff}{}", ICS.replace('\n', "\r\n")) }))
+            .route("/big.ics", get(|| async { big(6000) }))
+            .route("/huge.ics", get(|| async { big(20000) }))
+            .route("/page", get(|| async { "<html><body>Это страница</body></html>" }))
+            .route("/gone", get(|| async { StatusCode::NOT_FOUND }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    #[tokio::test]
+    async fn calendar_plugin_reads_ical_with_repeats_and_time_zones() {
+        let base = calendar_server().await;
+        let dir = std::env::temp_dir().join(format!("jarvis-cal-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/calendar");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let manifest = include_str!("../../../../plugins/calendar/plugin.json")
+            .replace("0.11.2", "0.1.0")
+            .replace("\"calendar.google.com\",", "\"127.0.0.1\",");
+        std::fs::write(plugin.join("plugin.json"), manifest).unwrap();
+        std::fs::write(plugin.join("icon.svg"), include_str!("../../../../plugins/calendar/icon.svg")).unwrap();
+        // Часы плагина стоят на среде 24 марта 2027, 07:00 в Подгорице: перед переходом на летнее время.
+        let target = "2027-03-24T06:00:00Z".parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        let shift = target - jiff::Timestamp::now().as_millisecond();
+        let source = format!(
+            "do local real = jarvis.now jarvis.now = function() return real() + ({shift}) end end\n{}",
+            include_str!("../../../../plugins/calendar/main.lua")
+        );
+        std::fs::write(plugin.join("main.lua"), source).unwrap();
+        let hooks = Hooks { info: Box::new(|| json!({"timezone": "Europe/Podgorica"})), ..Hooks::default() };
+        let host = Host::new(dir.clone(), hooks);
+        host.load().await;
+        assert_eq!(host.list()[0]["running"], true, "{:?}", host.list());
+        let say = async |text: &str| host.command(text).await;
+        let status = || host.list()[0]["status"].as_str().unwrap_or("").to_string();
+        let connect = async |path: &str, wait: &str| {
+            let values = json!({ "url": format!("{base}{path}") });
+            host.set_settings("calendar", values.as_object().unwrap()).unwrap();
+            for _ in 0..600 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if status().contains(wait) {
+                    return;
+                }
+            }
+            panic!("статус «{}», ждали «{wait}»", status());
+        };
+
+        assert!(say("что у меня сегодня").await.unwrap().contains("не подключён"));
+        connect("/secret-token/cal.ics", "Подключён").await;
+        assert!(!status().contains("secret-token") && !status().contains("незнаком"), "{}", status());
+
+        assert_eq!(
+            say("Джарвис, что у меня сегодня?").await.unwrap(),
+            "Сегодня 5 событий: в 8:00 Лекарство, в 9:00 Стоматолог, в 14:00 Созвон с Нью-Йорком, \
+             в 16:00 Свой пояс, в 18:00 Бассейн."
+        );
+        assert_eq!(
+            say("что у меня завтра").await.unwrap(),
+            "Завтра 2 события: весь день День рождения Пети, в 8:00 Лекарство."
+        );
+        assert_eq!(say("когда следующая встреча").await.unwrap(), "Следующее событие: сегодня в 8:00, Лекарство.");
+        assert_eq!(say("что у меня в кармане").await, None);
+        let week = say("что у меня на неделе").await.unwrap();
+        assert!(week.contains("Послезавтра в 10:00 Отчёт."), "{week}");
+        assert!(week.contains("В понедельник в 10:00 После перевода часов"), "{week}");
+
+        let ask = async |args: Value| host.call_tool("calendar_events", &args.to_string()).await.unwrap();
+        let head = "Сегодня среда, 24 марта 2027.\n";
+        // Исключённое повторение и последняя пятница месяца.
+        assert_eq!(ask(json!({"from": "2027-03-26"})).await, format!("{head}пятница, 26 марта:\n10:00–11:00 Отчёт"));
+        // Перенесённое повторение, последний будний день месяца, повтор через неделю.
+        assert_eq!(
+            ask(json!({"from": "2027-03-31"})).await,
+            format!("{head}среда, 31 марта:\nвесь день Платёж\n12:00 Через неделю\n19:30–20:30 Бассейн")
+        );
+        // После перевода часов: событие в UTC, перенесённая строка и пояс Outlook из самого календаря.
+        assert_eq!(
+            ask(json!({"from": "2027-03-29"})).await,
+            format!("{head}понедельник, 29 марта:\n10:00 После перевода часов\n12:00 Обед по Outlook\n14:00 Очень длинное название встречи")
+        );
+        let found = ask(json!({"query": "стоматолога"})).await;
+        assert!(found.contains("9:00–10:00 Стоматолог (Клиника, кабинет 5)"), "{found}");
+
+        let act = async |action: &str| {
+            let input = serde_json::from_value(json!({"step": "", "value": ""})).unwrap();
+            host.card_action("calendar", action, input).await.unwrap()["message"].as_str().unwrap().to_string()
+        };
+        assert_eq!(act("check").await, "Всё работает. Следующее событие: сегодня в 8:00, Лекарство.");
+
+        connect("/page", "не календарь").await;
+        assert!(say("что у меня сегодня").await.unwrap().contains("не календарь"));
+        connect("/gone", "404").await;
+        connect("/huge.ics", "больше 4 МБ").await;
+        connect("/big.ics", "Подключён").await;
+        assert!(ask(json!({"query": "номер 5999"})).await.contains("Событие номер 5999"));
+
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     async fn fixture(source: &str, permissions: Vec<&str>) -> (Arc<Host>, PathBuf) {
         fixture_hooks(source, permissions, Hooks::default()).await
     }
