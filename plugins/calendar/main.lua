@@ -128,8 +128,7 @@ local function builtin(name)
   builtin_cache[name] = false
 end
 
--- Смещение пояса (секунды) для местного времени t.
-local function offset(zone, t)
+local function find_offset(zone, t)
   local best_at, best, first_at, first
   local year = civil(t // DAY)
   for _, rule in ipairs(zone) do
@@ -154,6 +153,17 @@ local function offset(zone, t)
     end
   end
   return best or first or 0
+end
+
+-- Смещение пояса (секунды) для местного времени t. Переходы бывают по границам получасов,
+-- поэтому ответ запоминается: в большом календаре это тысячи одинаковых вычислений.
+local function offset(zone, t)
+  local memo = zone.memo
+  if not memo then memo = {}; zone.memo = memo end
+  local key = t // 1800
+  local off = memo[key]
+  if not off then off = find_offset(zone, t); memo[key] = off end
+  return off
 end
 
 -- Пояс колонки. Если название незнакомо, берётся пояс из самого календаря.
@@ -664,6 +674,18 @@ end
 local function matches(rule, start, day)
   if day < start then return false end
   if day == start then return true end
+  -- Быстрый отсев: у еженедельных серий большинство дней не подходит по дню недели.
+  if rule.freq == 'WEEKLY' then
+    local wd, ok = weekday(day), false
+    if not rule.byday then
+      ok = wd == weekday(start)
+    else
+      for _, by in ipairs(rule.byday) do
+        if by.wd == wd then ok = true end
+      end
+    end
+    if not ok then return false end
+  end
   local y, m, d = civil(day)
   local sy, sm, sd = civil(start)
   local freq = rule.freq
@@ -677,12 +699,7 @@ local function matches(rule, start, day)
     local week = day - (weekday(day) - rule.wkst) % 7
     local first = start - (weekday(start) - rule.wkst) % 7
     if ((week - first) // 7) % rule.interval ~= 0 then return false end
-    if rule.month and not has(rule.month, m) then return false end
-    if not rule.byday then return weekday(day) == weekday(start) end
-    for _, by in ipairs(rule.byday) do
-      if by.wd == weekday(day) then return true end
-    end
-    return false
+    return not rule.month or has(rule.month, m)
   end
   if freq == 'MONTHLY' then
     if ((y * 12 + m) - (sy * 12 + sm)) % rule.interval ~= 0 then return false end
@@ -740,14 +757,15 @@ local function moment(cal, t)
   return to_utc(zone_of(cal, t), t.day * DAY + t.sec)
 end
 
--- События, попадающие в дни [from, to) по поясу колонки.
-occurrences = function(from, to)
+-- События, попадающие в дни [from, to) по поясу колонки; wanted(title) отсеивает лишние заранее.
+occurrences = function(from, to, wanted)
   local zone = home_zone()
   local from_utc, to_utc_ = to_utc(zone, from * DAY), to_utc(zone, to * DAY)
   local out, seen = {}, {}
   for slot = 1, 3 do
     local cal = cals[slot]
     for _, e in ipairs(cal and cal.events or {}) do
+      if wanted and not wanted(e.title) then goto next_event end
       local start, rule = e.start, e.rule
       local event_zone = not start.allday and zone_of(cal, start) or nil
       local skip = nil
@@ -779,8 +797,9 @@ occurrences = function(from, to)
         skip = {}
         for _, t in ipairs(e.skip or {}) do skip[moment(cal, t)] = true end
         for _, t in ipairs(cal.moved[e.uid] or {}) do skip[moment(cal, t)] = true end
+        local skipping = next(skip) ~= nil
         local function try(t)
-          if not skip[moment(cal, t)] then emit(t.day) end
+          if not (skipping and skip[moment(cal, t)]) then emit(t.day) end
         end
         local function at_day(day) return { day = day, sec = start.sec, allday = start.allday, utc = start.utc, tz = start.tz } end
         if not rule then
@@ -795,7 +814,7 @@ occurrences = function(from, to)
             if matches(rule, start.day, day) then
               local t = at_day(day)
               local within = true
-              if rule.till then
+              if rule.till and day >= rule.till.day - 1 then
                 if start.allday or rule.till.allday then
                   within = day <= rule.till.day
                 else
@@ -809,9 +828,10 @@ occurrences = function(from, to)
           end
         end
         for _, t in ipairs(e.extra or {}) do
-          if not skip[moment(cal, t)] then emit(t.day) end
+          try(t)
         end
       end
+      ::next_event::
     end
   end
   table.sort(out, function(a, b)
@@ -1010,15 +1030,11 @@ local function tool(args)
   local query = type(args.query) == 'string' and jarvis.norm(args.query) ~= '' and args.query or nil
   local count = math.tointeger(tonumber(args.days)) or (query and 365 or 1)
   count = math.max(1, math.min(count, query and 365 or 31))
-  local items = occurrences(from, from + count)
+  local wanted = query and function(title) return found_in(title, query) end
+  local items = occurrences(from, from + count, wanted)
   if query then
     local picked = {}
-    for _, item in ipairs(items) do
-      if found_in(item.title, query) then
-        picked[#picked + 1] = item
-        if #picked >= 5 then break end
-      end
-    end
+    for i = 1, math.min(#items, 5) do picked[i] = items[i] end
     if #picked == 0 then return head .. ' В календаре не нашлось событий по запросу «' .. cut(query, 40) .. '».' .. stale() end
     return head .. '\n' .. lines(picked, today) .. stale()
   end
