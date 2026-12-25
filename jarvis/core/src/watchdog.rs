@@ -2,7 +2,7 @@
 //! Работает под jarvis-supervisor (он и поднимает ядро заново). Алису, platformd и launcher не трогает:
 //! их перезапуск — отдельное правило (alice::watch_mic, не больше раза за загрузку).
 //! Без циклов: микрофон должен был раньше работать в этом запуске, между перезапусками не меньше
-//! получаса и не больше трёх за загрузку. Отключить: файл `no-watchdog` в папке данных.
+//! получаса и не больше трёх за загрузку. По умолчанию выключен: включается в панели (настройка `watchdog`).
 
 use crate::web::App;
 use std::{
@@ -24,7 +24,8 @@ const MAX_PER_BOOT: usize = 3;
 enum Mic {
     Online,
     Offline,
-    /// Выключен человеком или звук идёт из другого источника.
+    /// Выключен человеком или звук идёт из другого источника. Режим «Без Алисы» сюда не входит: в нём звук слушает
+    /// только Джарвис, и пропавший микрофон там такая же поломка.
     Excused,
 }
 
@@ -113,7 +114,6 @@ fn mic_state(app: &App) -> Mic {
     } else if mic.is_muted()
         || mic.is_external_override()
         || app.data_dir.join("no-mic").exists()
-        || app.data_dir.join("no-alice").exists()
     {
         Mic::Excused
     } else {
@@ -143,7 +143,7 @@ pub fn spawn(app: &App) {
         let mut refused = false;
         loop {
             std::thread::sleep(PERIOD);
-            if app.data_dir.join("no-watchdog").exists() {
+            if !app.store.with(|s| s.watchdog) {
                 watch = Watch::default();
                 continue;
             }
