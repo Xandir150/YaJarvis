@@ -692,9 +692,6 @@ pub struct Settings {
     pub vpn_subscriptions: Vec<VpnSubscription>,
     #[serde(skip_serializing_if = "is_false")]
     pub vpn_auto_switch: bool,
-    /// Переключение аккаунтов ChatGPT и VPN-серверов уже включено один раз: дальше — как выберет хозяин.
-    #[serde(skip_serializing_if = "is_false")]
-    pub auto_switch_set: bool,
 
     #[serde(deserialize_with = "nd")]
     pub profiles: Vec<Profile>,
@@ -886,7 +883,6 @@ impl Default for Settings {
             vpn: BTreeMap::new(),
             vpn_subscriptions: vec![],
             vpn_auto_switch: false,
-            auto_switch_set: false,
             profiles: vec![Profile {
                 id: "p1".into(),
                 name: "Джарвис".into(),
@@ -1562,18 +1558,8 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 pub const MIC_BOOST_DB: (i64, i64) = (5, 24);
 pub const MIC_GAIN_DB: (i64, i64) = (0, 42);
 
-/// Несколько аккаунтов ChatGPT или VPN-серверов — при отказе текущего берём следующий. Включаем один раз.
-fn default_auto_switch(s: &mut Settings) -> bool {
-    if s.auto_switch_set {
-        return false;
-    }
-    (s.chatgpt_auto_switch, s.vpn_auto_switch, s.auto_switch_set) = (true, true, true);
-    true
-}
-
 fn migrate(s: &mut Settings) -> bool {
     let mut dirty = crate::chatgpt_accounts::ensure(s);
-    dirty |= default_auto_switch(s);
     let boost = s.mic_boost_db.clamp(MIC_BOOST_DB.0, MIC_BOOST_DB.1);
     if boost != s.mic_boost_db {
         s.mic_boost_db = boost;
