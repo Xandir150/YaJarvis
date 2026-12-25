@@ -524,6 +524,9 @@ pub async fn listen(State(app): State<App>, Json(req): Json<ListenReq>) -> Respo
     if req.respect_night.unwrap_or(true) && app.store.is_night() {
         return reply(StatusCode::OK, json!({"ok": true, "answered": false, "answer": "", "skipped": "night_mode"}));
     }
+    if app.store.with(|s| s.dnd()) {
+        return reply(StatusCode::OK, json!({"ok": true, "answered": false, "answer": "", "skipped": "do_not_disturb"}));
+    }
     let engine = app.engine.clone();
     if engine.mic.is_muted() || !engine.mic.online() {
         let error = if engine.mic.is_muted() { "Микрофон колонки выключен" } else { "Микрофон колонки не на связи" };

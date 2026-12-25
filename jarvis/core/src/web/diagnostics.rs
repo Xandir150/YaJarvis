@@ -234,6 +234,7 @@ pub(crate) fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
     push_secret(&mut set, &s.password_hash);
     push_secret(&mut set, &s.session_key);
     push_secret(&mut set, &s.ha_bridge_token);
+    push_secret(&mut set, &s.coder_token);
 
     if let Some(token) = s.home_assistant.get("token").and_then(Value::as_str) {
         push_secret(&mut set, token);

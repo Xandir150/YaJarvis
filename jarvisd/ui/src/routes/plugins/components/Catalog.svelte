@@ -4,6 +4,7 @@
   import { icon, plural } from "#helpers/core.js";
   import { plIcon, plSize } from "#state/plugins.js";
   import PluginName from "./PluginName.svelte";
+  import YacoderCard from "./YacoderCard.svelte";
 
   const categories = [
     ["", "Все категории"], ["assistant", "Ассистенты и голоса"], ["home", "Умный дом"], ["media", "Музыка и видео"],
@@ -69,6 +70,8 @@
 </script>
 
 <header class="ph"><h1>Каталог</h1><p class="sub">Бесплатные плагины для Джарвиса. Ставятся в одно нажатие.</p></header>
+
+<YacoderCard />
 
 <div class="cat-bar">
   <div class="cat-tools">
