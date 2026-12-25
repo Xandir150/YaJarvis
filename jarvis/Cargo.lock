@@ -1340,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-homeassistant"
-version = "0.11.2"
+version = "0.11.5"
 dependencies = [
  "axum",
  "futures-util",
@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-station-plugins"
-version = "0.11.2"
+version = "0.11.5"
 dependencies = [
  "jarvis-homeassistant",
  "jarvis-plugin-sdk",
