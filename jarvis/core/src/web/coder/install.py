@@ -2,11 +2,11 @@
 """Ставит плагин Yacoder в Claude Code и Codex: MCP-сервер колонки, хуки и скилл.
 
 Этот файл отдаёт сама колонка, уже со своим адресом и токеном. Повторный запуск обновляет установку.
-Всё лежит в ~/.yacoder; удалить: `claude plugin uninstall yacoder@yacoder`, `codex plugin remove yacoder@yacoder`
-и эту папку.
+Всё лежит в ~/.yacoder; удалить вместе с плагинами: `sh ~/.yacoder/remove.sh`.
 """
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -126,6 +126,17 @@ def run(*args):
     return done.returncode == 0, (done.stderr or done.stdout).strip()
 
 
+def write_remover(claude, codex):
+    """Скрипт удаления с теми же путями к кодерам, какие нашлись при установке."""
+    lines = ["#!/bin/sh", "# Убирает Yacoder с этого компьютера."]
+    for tool, remove in ((claude, "uninstall"), (codex, "remove")):
+        if tool:
+            lines.append(f"{shlex.quote(tool)} plugin {remove} yacoder@yacoder")
+            lines.append(f"{shlex.quote(tool)} plugin marketplace remove yacoder")
+    lines.append('rm -rf "$HOME/.yacoder"')
+    write(ROOT / "remove.sh", "\n".join(lines) + "\n")
+
+
 def install(title, tool, remove, add):
     for args in remove:  # прошлой установки может не быть
         run(tool, *args)
@@ -148,6 +159,7 @@ def main():
         "/Applications/Codex.app/Contents/Resources/codex",
         home / ".local/bin/codex",
     )
+    write_remover(claude, codex)
     done = []
     if claude:
         done.append(install(

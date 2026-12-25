@@ -6,6 +6,9 @@
   let info = $state.raw(null);
   let command = $state("");
   let busy = $state(false);
+  // Установщик кладёт на компьютер скрипт удаления: колонка сама до компьютера не дотянется.
+  const REMOVE = "sh ~/.yacoder/remove.sh";
+  let disconnected = $state(false);
 
   onMount(async () => {
     info = await api("GET", "/api/coder").catch(() => null);
@@ -22,17 +25,19 @@
     }
   }
 
-  const copy = () => copyText(command).then(() => toast("Команда скопирована"), () => toast("Не получилось скопировать", true));
+  const copy = (text) => copyText(text).then(() => toast("Команда скопирована"), () => toast("Не получилось скопировать", true));
   const connect = () => run(async () => {
     const data = await api("POST", "/api/coder", {});
     command = data.command;
+    disconnected = false;
     info = { connected: true, tail: data.tail };
-    await copy();
+    await copy(command);
   });
   const disconnect = () => run(async () => {
     if (!confirm("Отключить все кодеры от колонки?")) return;
     await api("DELETE", "/api/coder");
     command = "";
+    disconnected = true;
     info = { connected: false, tail: "" };
   });
 </script>
@@ -65,7 +70,15 @@
           <span>Выполните в терминале на компьютере из той же сети (macOS или Linux):</span>
           <div class="yac-line">
             <code data-yacoder-command>{command}</code>
-            <button type="button" class="btn" onclick={copy}>Копировать</button>
+            <button type="button" class="btn" onclick={() => copy(command)}>Копировать</button>
+          </div>
+        </div>
+      {:else if disconnected}
+        <div class="yac-cmd">
+          <span>Колонка отключена. Чтобы убрать плагин и с компьютера, выполните на нём:</span>
+          <div class="yac-line">
+            <code data-yacoder-remove>{REMOVE}</code>
+            <button type="button" class="btn" onclick={() => copy(REMOVE)}>Копировать</button>
           </div>
         </div>
       {/if}
