@@ -3,6 +3,8 @@
   "name": "Календарь",
   "version": "1.0.0",
   "description": "«Что у меня сегодня?», «Когда следующая встреча?». Google, Outlook, iCloud и другие календари по ссылке iCal, только чтение.",
+  "author": "Xandir150",
+  "homepage": "https://github.com/Xandir150/yajarvis-plugin-calendar",
   "kind": "lua",
   "main": "main.lua",
   "api": 1,
