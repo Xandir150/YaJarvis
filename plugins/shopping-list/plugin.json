@@ -4,6 +4,7 @@
   "version": "1.0.1",
   "description": "«Добавь молоко в список покупок», «что купить?». Открывается с телефона, присылается в Telegram.",
   "author": "Xandir150",
+  "homepage": "https://github.com/Xandir150/yajarvis-plugin-shopping-list",
   "kind": "lua",
   "main": "main.lua",
   "api": 1,
