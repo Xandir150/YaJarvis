@@ -969,6 +969,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn shopping_list_goes_through_a_configured_telegram_bot() {
+        use axum::{Json, Router, extract::State as AxumState, routing::{get, post}};
+        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+        let app = Router::new()
+            .route("/botTEST_TOKEN/getUpdates", get(|| async { Json(json!({"ok": true, "result": []})) }))
+            .route(
+                "/botTEST_TOKEN/sendMessage",
+                post(|AxumState(sent): AxumState<Arc<Mutex<Vec<String>>>>, Json(body): Json<Value>| async move {
+                    sent.lock().unwrap().push(format!("{} {}", body["chat_id"], body["text"].as_str().unwrap_or("")));
+                    Json(json!({"ok": true, "result": {"message_id": 1}}))
+                }),
+            )
+            .with_state(sent.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+        let dir = std::env::temp_dir().join(format!("jarvis-shop-tg-{}", crate::settings::rand_hex(6)));
+        let shop = dir.join("plugins/shopping-list");
+        std::fs::create_dir_all(&shop).unwrap();
+        let manifest = include_str!("../../../../plugins/shopping-list/plugin.json").replace("0.11.2", "0.1.0");
+        std::fs::write(shop.join("plugin.json"), manifest).unwrap();
+        std::fs::write(shop.join("main.lua"), include_str!("../../../../plugins/shopping-list/main.lua")).unwrap();
+        std::fs::write(shop.join("icon.svg"), include_str!("../../../../plugins/shopping-list/icon.svg")).unwrap();
+        let bot = dir.join("plugins/telegram");
+        std::fs::create_dir_all(&bot).unwrap();
+        let mut manifest: Value = serde_json::from_str(include_str!("testdata/telegram/plugin.json")).unwrap();
+        manifest["network_allow"] = json!(["127.0.0.1"]);
+        std::fs::write(bot.join("plugin.json"), manifest.to_string()).unwrap();
+        let source = format!(
+            "jarvis.telegram_api_base = \"http://{addr}\"\njarvis.telegram_poll_timeout = 0\n{}",
+            include_str!("testdata/telegram/main.lua")
+        );
+        std::fs::write(bot.join("main.lua"), source).unwrap();
+
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        assert!(host.command("добавь молоко в список покупок").await.is_some());
+        // Плагин бота стоит, но токена нет: говорит, что сделать.
+        let answer = host.command("пришли список покупок в телеграм").await.unwrap();
+        assert!(answer.contains("не настроен"), "{answer}");
+        host.set_settings("telegram", json!({"bot_token":"TEST_TOKEN","allowed_users":"777"}).as_object().unwrap()).unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let answer = host.command("пришли список покупок в телеграм").await.unwrap();
+                if !answer.contains("не настроен") { break answer; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer, "Сообщение отправлено в Telegram.");
+        let messages = sent.lock().unwrap().clone();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].contains("777") && messages[0].contains("молоко"), "{messages:?}");
+        host.stop_all().await;
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     async fn fixture(source: &str, permissions: Vec<&str>) -> (Arc<Host>, PathBuf) {
         fixture_hooks(source, permissions, Hooks::default()).await
     }
