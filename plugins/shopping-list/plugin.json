@@ -1,0 +1,21 @@
+{
+  "id": "shopping-list",
+  "name": "Список покупок",
+  "version": "1.0.0",
+  "description": "«Добавь молоко в список покупок», «что купить?». Список виден с телефона в панели Джарвиса и присылается в Telegram.",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "productivity",
+  "icon": "list",
+  "provides": ["tools", "commands"],
+  "permissions": ["tools", "commands", "storage", "plugins"],
+  "min_core": "0.11.2",
+  "actions": [
+    { "id": "show", "label": "Показать" },
+    { "id": "add", "label": "Добавить" },
+    { "id": "remove", "label": "Вычеркнуть" },
+    { "id": "send", "label": "В Telegram" },
+    { "id": "clear", "label": "Очистить" }
+  ]
+}

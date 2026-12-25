@@ -789,6 +789,68 @@ mod tests {
         assert!(host.tools().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[tokio::test]
+    async fn shopping_list_plugin_voice_tool_and_panel() {
+        let dir = std::env::temp_dir().join(format!("jarvis-shop-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/shopping-list");
+        std::fs::create_dir_all(&plugin).unwrap();
+        // Версия ядра в тестах берётся из окружения сборки, поэтому min_core здесь не проверяется.
+        let manifest = include_str!("../../../../plugins/shopping-list/plugin.json").replace("0.11.2", "0.1.0");
+        std::fs::write(plugin.join("plugin.json"), manifest).unwrap();
+        std::fs::write(plugin.join("main.lua"), include_str!("../../../../plugins/shopping-list/main.lua")).unwrap();
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        assert_eq!(host.list()[0]["running"], true, "{:?}", host.list());
+        let say = async |text: &str| host.command(text).await;
+
+        assert_eq!(say("Что купить?").await.unwrap(), "Список покупок пуст.");
+        assert_eq!(say("Джарвис, добавь молоко в список покупок").await.unwrap(), "Добавил в список: молоко.");
+        assert_eq!(say("добавь в список покупок хлеб").await.unwrap(), "Добавил в список: хлеб.");
+        assert_eq!(say("добавь молоко в покупки").await.unwrap(), "Уже в списке: молоко.");
+        // Несколько слов разбирает ассистент, а не быстрая фраза.
+        assert_eq!(say("добавь хлеб и яйца в список покупок").await, None);
+        assert_eq!(say("добавь песню в плейлист").await, None);
+        assert_eq!(say("что купить в подарок").await, None);
+        assert_eq!(say("вычеркни пиво").await, None);
+        let out = host.call_tool("shopping_list", r#"{"action":"add","items":["сыр","туалетная бумага","сыр"]}"#).await.unwrap();
+        assert!(out.to_string().contains("туалетная бумага"), "{out:?}");
+        assert_eq!(say("что купить").await.unwrap(), "В списке покупок: молоко, хлеб, сыр, туалетная бумага.");
+        assert_eq!(say("вычеркни молока").await.unwrap(), "Вычеркнул: молоко.");
+        assert_eq!(say("очисти список покупок").await.unwrap(), "Очистил список покупок.");
+        assert_eq!(say("что купить").await.unwrap(), "Список покупок пуст.");
+        assert_eq!(say("верни список покупок").await.unwrap(), "Вернул список покупок.");
+        assert!(say("пришли список покупок в телеграм").await.unwrap().contains("Telegram-бот"));
+        assert!(host.list()[0].to_string().contains("Купить (3)"), "{:?}", host.list());
+
+        let act = async |action: &str, step: &str, value: &str| {
+            let input = serde_json::from_value(json!({"step":step,"value":value})).unwrap();
+            host.card_action("shopping-list", action, input).await.unwrap()
+        };
+        assert_eq!(act("show", "", "").await["message"], "1. хлеб\n2. сыр\n3. туалетная бумага");
+        assert_eq!(act("add", "", "").await["prompt"]["type"], "text");
+        act("add", "items", "гречка, лук").await;
+        assert_eq!(act("remove", "", "").await["prompt"]["options"].as_array().unwrap().len(), 5);
+        act("remove", "item", "сыр").await;
+        assert_eq!(act("clear", "", "").await["prompt"]["type"], "select");
+        act("clear", "confirm", "no").await;
+        assert_eq!(say("что купить").await.unwrap(), "В списке покупок: хлеб, туалетная бумага, гречка, лук.");
+
+        // Переполнение и длинные названия не ломают кнопки панели.
+        for i in 0..120 {
+            act("add", "items", &format!("очень длинное название товара номер {i} с подробностями и уточнениями")).await;
+        }
+        assert!(act("show", "", "").await["message"].as_str().unwrap().contains("Всего позиций: 100"));
+        assert_eq!(act("remove", "", "").await["prompt"]["options"].as_array().unwrap().len(), 100);
+
+        // Список переживает перезапуск ядра.
+        host.stop_all().await;
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        assert!(host.command("что купить").await.unwrap().starts_with("В списке покупок: хлеб, туалетная бумага"));
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     async fn fixture(source: &str, permissions: Vec<&str>) -> (Arc<Host>, PathBuf) {
         fixture_hooks(source, permissions, Hooks::default()).await
     }
