@@ -65,7 +65,9 @@ impl Engine {
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let iot_sound = Arc::new(std::sync::Mutex::new(None::<String>));
         let work = async {
-            if let Some(reply) = crate::hardware::battery_reply(command) { return Ok(reply); }
+            if crate::hardware::has_battery() && crate::hardware::asks_battery(command) {
+                return tokio::task::spawn_blocking(crate::hardware::battery_status).await.map_err(|e| e.to_string());
+            }
             if fastcmd::no_schedule_action(command) {
                 return Ok("Ничего не менял.".into());
             }
@@ -74,6 +76,9 @@ impl Engine {
             }
             if let Some(answer)=crate::multiroom::house::command_with_transcript(command, text).await{return Ok(answer)}
             if let Some(answer) = crate::delayed::handle(command, &s.now()) {
+                return Ok(answer);
+            }
+            if let Some(answer) = self.tools.timers.as_ref().and_then(|tm| tm.missed_reply(command, &s.now())) {
                 return Ok(answer);
             }
             if crate::music::is_set_current_track_as_alarm(command) {
@@ -120,7 +125,7 @@ impl Engine {
                         rules::TEXT_RULES,
                         rules::BACKEND_RULES
                     );
-                    return crate::llm::ask_with_pool(
+                    return crate::tools::ASKED.scope(text.to_string(), crate::llm::ask_with_pool(
                         &self.host,
                         &s,
                         &p,
@@ -129,7 +134,7 @@ impl Engine {
                         &self.tools,
                         defs,
                         Some(&self.gemini_pool),
-                    )
+                    ))
                     .await;
                 }
                 crate::plugins::CommandOutcome::None => {}
@@ -204,7 +209,7 @@ impl Engine {
                 rules::TEXT_RULES,
                 rules::BACKEND_RULES
             );
-            crate::llm::ask_with_pool(
+            crate::tools::ASKED.scope(text.to_string(), crate::llm::ask_with_pool(
                 &self.host,
                 &s,
                 &p,
@@ -213,7 +218,7 @@ impl Engine {
                 &self.tools,
                 defs,
                 Some(&self.gemini_pool),
-            )
+            ))
             .await
         };
         let result = tokio::select! {

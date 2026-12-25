@@ -26,9 +26,10 @@
   let session;
   let interval;
   let fastPoll;
+  let checkedBuild = Date.now();
+  let lost = false;
   let misses = 0;
   let offline = $state(false);
-  let checkedBuild = Date.now();
 
   setPanel({ poll, onPoll });
 
@@ -139,18 +140,21 @@
     try {
       if (!await readJournal(signal) || signal.aborted) return;
     } catch (error) {
+      if (signal.aborted) return;
+      lost = true;
       // Один сорвавшийся опрос — ещё не повод пугать: показываем после двух подряд.
-      if (error.offline && !signal.aborted && ++misses >= 2) offline = true;
+      if (error.offline && ++misses >= 2) offline = true;
       return;
     }
+    misses = 0;
+    offline = false;
     // После перезапуска колонки проверяем сборку сразу, без обрыва — раз в минуту.
-    if (misses || offline || Date.now() - checkedBuild > 60_000) {
+    if (lost || Date.now() - checkedBuild > 60_000) {
       checkedBuild = Date.now();
+      lost = false;
       void updated.check();
     }
     reloadOutdated();
-    misses = 0;
-    offline = false;
     orb = readOrb();
     refreshVolume();
     if (view === navigation) void pageRefresh?.();

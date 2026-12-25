@@ -13,6 +13,7 @@ mod bio;
 mod blocking;
 mod bluetooth;
 mod chatgpt;
+mod clock_sync;
 mod chatgpt_accounts;
 mod live_stats;
 mod buttons;
@@ -29,6 +30,8 @@ mod acoustics;
 mod engine;
 mod fastcmd;
 mod hardware;
+#[cfg(target_os = "linux")]
+mod cradle;
 mod mini1;
 mod home;
 mod jlog;
@@ -495,7 +498,7 @@ async fn run(f: Flags, store: settings::Store) {
         }
         tokio::spawn(async move {
             if !installing {
-                host.load().await;
+                host.load_at_boot().await;
             }
             tokio::spawn(proxy.run(host.clone()));
             host.clone().restore_pending_plugins().await;
@@ -507,6 +510,7 @@ async fn run(f: Flags, store: settings::Store) {
         tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
             host.stop_all().await;
+            led::release_for_exit();
             std::process::exit(0);
         });
     }
@@ -518,6 +522,7 @@ async fn run(f: Flags, store: settings::Store) {
                 s.recv().await;
                 log::info!("завершаюсь: останавливаю плагины");
                 host.stop_all().await;
+                led::release_for_exit();
                 std::process::exit(0);
             }
         });
@@ -569,6 +574,8 @@ async fn run(f: Flags, store: settings::Store) {
         });
     }
     leds.make_global();
+    #[cfg(target_os = "linux")]
+    cradle::start(&f.data, &leds);
     leds.set_muted(mic.is_muted());
     if leds.display_available() {
         leds.set_display_events(led_midi::load_events(&led_midi::events_dir(&f.data)));
@@ -700,7 +707,7 @@ async fn run(f: Flags, store: settings::Store) {
     tools.timers = Some(timers.clone());
     for (target, queue) in [(&mut tools.music, false), (&mut tools.music_queue, true)] {
         let (music, host, player_music) = (music.clone(), host.clone(), player.clone());
-        *target = Some(Arc::new(move |q, source| {
+        *target = Some(Arc::new(move |req: tools::MusicPlayRequest| {
             let (music, host, player_music) = (music.clone(), host.clone(), player_music.clone());
             Box::pin(async move {
                 if !queue {
@@ -711,7 +718,18 @@ async fn run(f: Flags, store: settings::Store) {
                     })
                     .await;
                 }
-                music.play_with_source(&host, &q, source.as_deref(), queue).await
+                music
+                    .play_with_options(
+                        &host,
+                        &req.query,
+                        music::MusicPlayOpts {
+                            source: req.source.as_deref(),
+                            account: req.account.as_deref(),
+                            speaker: req.speaker.as_ref(),
+                        },
+                        queue,
+                    )
+                    .await
             })
         }));
     }
@@ -762,6 +780,7 @@ async fn run(f: Flags, store: settings::Store) {
     {
         let mic_bt = mic.clone();
         bluetooth::spawn_supervisor(store.clone(), mic_bt);
+        clock_sync::start();
     }
     let engine = engine::Engine::new(
         tokio::runtime::Handle::current(),
@@ -871,6 +890,8 @@ async fn run(f: Flags, store: settings::Store) {
                 })
                 .ok();
         }));
+        let repeat_store = store.clone();
+        timers.set_repeat_alarms(move || repeat_store.with(|s| s.alarm_repeat));
         timers.start(
             move || st.with(|s| s.now()),
             move |item| {

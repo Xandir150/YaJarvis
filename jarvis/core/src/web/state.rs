@@ -250,6 +250,9 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
     let ha = &s.home_assistant;
     let mut vless = vless_view(&s.vless);
     let (info, verr) = app.proxy.status();
+    if app.proxy.removed() {
+        vless["plugin_removed"] = true.into();
+    }
     if !verr.is_empty() {
         vless["error"] = verr.into();
     }
@@ -268,13 +271,8 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
     let vqe_active = vqe_st.is_some();
     // После сбоя VQE могут отсутствовать оба процесса. Перезагрузка нужна лишь при конфликте режимов.
     let alice_running = !vqe_active && crate::alice::voice_daemon_running();
-    let ym_settings = app.plugins.settings("yandex-music");
-    let ym_token = ym_settings.get("token").and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let ym_quality = ym_settings.get("quality").and_then(Value::as_str).unwrap_or("high").to_string();
-    let ym_status = app.plugins.list().into_iter()
-        .find(|p| p["id"] == "yandex-music")
-        .and_then(|p| p["status"].as_str().map(str::to_owned))
-        .unwrap_or_default();
+    let mut yandex_music = super::music::yandex_music_state(&app).await;
+    yandex_music["login"] = super::yandex_login::status();
     let active_link = s.vless.trim();
     let vpn_subscriptions: Vec<Value> = s
         .vpn_subscriptions
@@ -298,13 +296,8 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "vpn_subscriptions": vpn_subscriptions,
         "vpn_auto_switch": s.vpn_auto_switch,
         "youtube": super::music::youtube_state(&app).await,
-        "yandex_music": {
-            "configured": !ym_token.is_empty(),
-            "token_tail": mask(&ym_token),
-            "quality": ym_quality,
-            "status": ym_status,
-            "login": super::yandex_login::status(),
-        },
+        "yandex_music": yandex_music,
+        "bio": app.bio.list_view(),
         "home_assistant": {
             "url": str_of(ha, "url"),
             "configured": crate::settings::has_all(ha, &["url", "token"]),
@@ -320,7 +313,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "smartlife": smartlife,
         "rooms": Value::Null,
         "update_available": app.updater.available(),
-        "speaker": {"model": model.name, "model_id": model.id, "battery_percent": hardware::battery_percent(model.id), "mic": app.engine.mic.online(), "mic_why": app.engine.mic.why(), "leds": app.engine.leds.available(),
+        "speaker": {"model": model.name, "model_id": model.id, "battery_percent": hardware::battery_percent(model.id), "charger_connected": hardware::charger_connected(), "mic": app.engine.mic.online(), "mic_why": app.engine.mic.why(), "leds": app.engine.leds.available(),
                     "music_lighting": app.engine.leds.music_available(), "display_animation": app.engine.leds.display_available(),
                     "led_patterns": app.engine.leds.system_patterns(),
                     "muted": app.engine.mic.is_muted(),
@@ -334,7 +327,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
                      "home_use": s.home_use_state(), "home_favorites": s.home_favorites, "speaker_room": s.speaker_room, "double_tap_scene": &s.double_tap_scene, "alarm_prep": &s.alarm_prep, "local_domain": &s.local_domain, "led": s.led, "train_mode": s.train_mode,
                      "language": s.language, "night": night, "modes": s.modes, "dnd_now": s.dnd(), "night_now": s.is_night(), "radio": !s.radio_off,
                      "standalone_no_alice": s.standalone_no_alice, "native_timers": s.native_timers,
-                     "alarm_button_only": s.alarm_button_only, "music_source": s.music_source,
+                     "alarm_button_only": s.alarm_button_only, "alarm_repeat": s.alarm_repeat, "maintenance": s.maintenance, "music_source": s.music_source,
                      "offline_home_commands": s.offline_home_commands,
                      "bio_enabled": s.bio_enabled, "bio_thresholds": &s.bio_thresholds, "gemini_voice_likes": &s.gemini_voice_likes, "counteractivation_enabled": s.counteractivation_enabled,
                      "onboarded": s.onboarded, "plugins_warned": s.plugins_warned},

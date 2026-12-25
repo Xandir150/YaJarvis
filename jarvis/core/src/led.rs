@@ -4,6 +4,11 @@
 //! Кольцо живое: «слушаю» — белый свет загорается сразу и дышит; «думаю» — бирюзовый огонёк бежит
 //! по кругу; «говорю» — фиолетовый свет вспыхивает в такт голосу.
 
+#[path = "led_station2.rs"]
+mod station2;
+#[path = "led_station3.rs"]
+mod station3;
+
 use crate::settings::{LedSettings, MusicLedMode};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -175,6 +180,8 @@ struct St {
     stopped: bool,
     chans: Vec<Chan>,
     mini1: Option<crate::mini1::Ring>,
+    station2: Option<station2::Panel>,
+    station3: Option<station3::Screen>,
     clock: Vec<Chan>, // сегменты LED-часов (Мини 3 / Миди / Мини 2): у них своя анимация
     clock_one_based: bool,
     saved: HashMap<PathBuf, i64>,
@@ -562,6 +569,15 @@ pub fn gamma_brightness(v: f64, max: i64) -> i64 {
     }
 }
 
+// Apply the minimum PWM to the pixel, not each component. For example, a
+// dim orange [0.05, 0.019, 0.005] used to turn into white [1, 1, 1].
+pub(crate) fn rgb_pwm(rgb: [f64; 3]) -> [u8; 3] {
+    let peak = rgb.into_iter().fold(0.0, f64::max);
+    let level = gamma_brightness(peak, 255);
+    if level == 0 { return [0; 3]; }
+    rgb.map(|channel| ((channel / peak).powf(2.2) * level as f64).round() as u8)
+}
+
 // The RGB framebuffer applies gamma after dimming. A minimum intended for
 // white clock segments would quantize most ring colours to zero.
 fn is_pro_light(name: &str) -> bool {
@@ -580,6 +596,27 @@ fn pro_light_nodes_skip_sync_and_mute() {
 
 fn ring_factor(dim: f64, lamp: bool) -> f64 {
     dim.clamp(if lamp { 0.35 } else { 0.26 }, 1.0)
+}
+
+/// В темноте автояркость опускается почти до нуля. Для часов это нужно, а разговор и громкость должны
+/// остаться видны (#153): RGB-каналы умножаются до гаммы, сегменты часов — после.
+const ACTIVE_RING_DIM: f64 = 0.6;
+const ACTIVE_CLOCK_DIM: f64 = 0.12;
+
+fn active_dim(dim: f64, floor: f64, active: bool) -> f64 {
+    if active { dim.max(floor) } else { dim }
+}
+
+#[test]
+fn dialog_stays_visible_in_the_dark() {
+    let dark = crate::led_scene::DARK_FACTOR;
+    assert_eq!(active_dim(dark, ACTIVE_RING_DIM, false), dark);
+    // яркость 45 % из #153: было 0–1 из 255, при пороге 0,45 — 7–8, и кольцо всё ещё еле видно
+    let ring = gamma_brightness(0.45 * active_dim(dark, ACTIVE_RING_DIM, true), 255);
+    assert!((12..=20).contains(&ring), "{ring}");
+    let segment = clock_brightness(0.72, 255, active_dim(dark, ACTIVE_CLOCK_DIM, true));
+    assert!((10..=30).contains(&segment), "{segment}");
+    assert_eq!(active_dim(1.0, ACTIVE_RING_DIM, true), 1.0);
 }
 
 fn clock_brightness(v: f64, max: i64, dim: f64) -> i64 {
@@ -855,10 +892,14 @@ fn clear_sysfs_boot_leds(sys: &Path) -> usize {
 
 fn midi_fb_trigger_fix(name: &str, trigger_raw: &str) -> Option<&'static str> {
     let lower = name.to_lowercase();
-    if !lower.starts_with("cucumber:") {
+    if !lower.starts_with("cucumber:") && !lower.starts_with("pickle:") {
         return None;
     }
-    let expected = if lower.contains(":ring") {
+    let expected = if lower.starts_with("pickle:ring:sync") {
+        "ledfb-ring-sync"
+    } else if lower == "pickle:logo:sync" {
+        "ledfb-logo-sync"
+    } else if lower.contains(":ring") {
         "ledfb-ring"
     } else if lower.contains(":logo") {
         "ledfb-logo"
@@ -868,6 +909,52 @@ fn midi_fb_trigger_fix(name: &str, trigger_raw: &str) -> Option<&'static str> {
     (current_trigger(trigger_raw) == "none"
         && trigger_raw.split_whitespace().any(|t| t == expected))
         .then_some(expected)
+}
+
+/// Мини 3: каналы кольца штатно ведёт ядро через ledfb-logo. Если прошлый запуск завершился с красным
+/// кадром «микрофон выключен», триггер остаётся снятым и кольцо горит до перезагрузки (#154).
+fn mini3_fb_trigger_fix(name: &str, trigger_raw: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase();
+    (!lower.starts_with("cucumber:")
+        && lower.contains("logo")
+        && !lower.contains("sync")
+        && ["red", "green", "blue"].iter().any(|c| lower.contains(c))
+        && current_trigger(trigger_raw) == "none"
+        && trigger_raw.split_whitespace().any(|t| t == "ledfb-logo"))
+        .then_some("ledfb-logo")
+}
+
+fn ensure_mini3_triggers(sys: &Path) -> usize {
+    let Ok(dir) = std::fs::read_dir(sys) else { return 0 };
+    let mut restored = 0;
+    for e in dir.flatten() {
+        let trig_path = e.path().join("trigger");
+        if let Ok(raw) = std::fs::read_to_string(&trig_path)
+            && let Some(expected) = mini3_fb_trigger_fix(&e.file_name().to_string_lossy(), &raw)
+        {
+            let _ = std::fs::write(e.path().join("brightness"), "0");
+            restored += usize::from(std::fs::write(&trig_path, expected).is_ok());
+        }
+    }
+    restored
+}
+
+/// Вызывать прямо перед выходом из процесса: отдаёт кольцо ядру, чтобы наш кадр не остался гореть.
+pub fn release_for_exit() {
+    let Some(inner) = GLOBAL.get().and_then(std::sync::Weak::upgrade) else { return };
+    let mut st = inner.st.lock().unwrap_or_else(|p| p.into_inner());
+    if st.mode == Mode::Off {
+        st.finish_idle_overlay();
+    } else {
+        for c in &mut st.chans {
+            write(&c.path, 0);
+        }
+        st.restore_triggers();
+    }
+    // При остановке процесса затухание может ещё идти, хотя режим уже Off.
+    if let Some(panel) = &mut st.station2 { panel.release(); }
+    // Замок не отпускаем: поток подсветки не должен успеть нарисовать ещё один кадр.
+    std::mem::forget(st);
 }
 
 fn ensure_midi_fb_triggers(sys: &Path) -> usize {
@@ -924,6 +1011,7 @@ fn current_trigger(raw: &str) -> &str {
 impl St {
     fn available(&self) -> bool {
         !self.chans.is_empty() || !self.clock.is_empty() || self.midi.ring.is_some() || self.midi.display.is_some() || self.mini1.is_some()
+            || self.station2.is_some() || self.station3.is_some()
     }
 
     fn read_clock(&self) -> Option<ClockReading> {
@@ -1737,6 +1825,19 @@ impl St {
         }
     }
 
+    fn draw_station3_clock(&mut self) {
+        if self.station3.is_none() { return; }
+        let time = self.read_clock();
+        let (dim, screen) = (self.dim, self.station3.as_mut().unwrap());
+        match time {
+            Some(time) => {
+                let level = clock_brightness(f64::from(time.brightness) / 100.0, 255, dim) as u8;
+                screen.clock(&clock_digits_mask(time.hh, time.mm), time.dot.is_some(), level);
+            }
+            None => screen.forget(),
+        }
+    }
+
     fn mini2_display(&self) -> bool {
         self.clock_one_based && self.clock.iter().any(|c| {
             c.path.parent().and_then(Path::file_name)
@@ -1767,9 +1868,15 @@ impl St {
         self.frames += 1;
         let k = (pal.iter().fold(0f64, |a, &v| a.max(v)) * 1.6).min(1.0);
         let rewrite = self.frames % 12 == 0;
+        // Здесь яркость умножается после гаммы, поэтому нижняя граница своя.
+        let dim = if self.auto_dim && self.midi.ring.is_none() && self.midi.display.is_none() {
+            active_dim(self.ambient.factor(Instant::now()), ACTIVE_CLOCK_DIM, true)
+        } else {
+            self.dim
+        };
         for c in self.clock.iter_mut() {
             let s = Self::clock_shape_at(mode, one_based, level, hear, &c.color, t);
-            let v = clock_brightness(k * s, c.max, self.dim);
+            let v = clock_brightness(k * s, c.max, dim);
             c.write_segment(v, rewrite);
         }
     }
@@ -1793,21 +1900,39 @@ impl St {
         })
     }
 
+    /// Кольцо что-то сообщает: разговор, громкость, будильник.
+    fn active(&self) -> bool {
+        self.mode != Mode::Off || self.vol_flash.is_some()
+    }
+
+    fn ambient_dim(&mut self, now: Instant) -> f64 {
+        if !self.auto_dim { return 1.0; }
+        if let Some(panel) = &self.station2 {
+            // Датчик видит свет самой панели. Берём замер до первого кадра
+            // и сохраняем коэффициент до конца диалога. Яркость профиля
+            // и ночной предел уже учтены в палитре до гамма-коррекции.
+            if panel.active() { return self.dim; }
+            return self.ambient.factor(now).max(0.70);
+        }
+        let k = self.ambient.factor(now);
+        if self.midi.display.is_some() || self.midi.ring.is_some() {
+            crate::led_scene::midi_dim(k, self.ambient.has_sample())
+        } else {
+            active_dim(k, ACTIVE_RING_DIM, self.active())
+        }
+    }
+
     fn frame(&mut self) {
         self.draw();
         flush_ring();
     }
 
     fn draw(&mut self) {
-        self.dim = if self.auto_dim {
-            let k = self.ambient.factor(Instant::now());
-            if self.midi.display.is_some() || self.midi.ring.is_some() {
-                crate::led_scene::midi_dim(k, self.ambient.has_sample())
-            } else { k }
-        } else { 1.0 };
+        self.dim = self.ambient_dim(Instant::now());
         if let Some(display) = &mut self.midi.display {
             display.set_dim(self.dim);
         }
+        self.draw_station3_clock();
         if self.midi.ring.is_some() {
             self.midi_frame();
             return;
@@ -1817,6 +1942,9 @@ impl St {
             self.yield_midi_lights();
             if let Some(mini1) = &mut self.mini1 {
                 mini1.release();
+            }
+            if let Some(panel) = &mut self.station2 {
+                panel.release();
             }
             return;
         }
@@ -1898,6 +2026,13 @@ impl St {
             }
         }
         if self.mode == Mode::Off {
+            if let Some(panel) = &mut self.station2 {
+                if self.muted {
+                    panel.release();
+                } else {
+                    panel.step_exit(now);
+                }
+            }
             if muted {
                 if let Some(mini1) = &mut self.mini1 {
                     let v = gamma_brightness(0.35 * self.dim, 255) as u8;
@@ -1939,6 +2074,14 @@ impl St {
         let pal = self.palette.get(self.mode);
         let (mode, level, groups, lvl_elapsed, doa) =
             (self.mode, self.level, self.groups, self.lvl_at.elapsed(), self.doa);
+        if let Some(panel) = &mut self.station2 {
+            if self.muted {
+                panel.release();
+            } else {
+                panel.paint(mode, pal, self.since.elapsed(), self.dim);
+            }
+            return;
+        }
         // Волна идёт и поверх часов Алисы: после разговора сегменты возвращаются как были (#149).
         if !display_playing && !self.clock.is_empty() {
             self.draw_clock_mode(t);
@@ -2037,10 +2180,14 @@ impl St {
 
 impl Leds {
     pub fn new(source: Box<dyn Fn() -> LedSettings + Send + Sync>) -> Arc<Leds> {
+        Self::new_at(source, Path::new("/sys/class/leds"))
+    }
+
+    pub(crate) fn new_at(source: Box<dyn Fn() -> LedSettings + Send + Sync>, sys: &Path) -> Arc<Leds> {
         let mut chans = vec![];
         let mut clock = vec![];
         let mut groups: BTreeMap<String, usize> = BTreeMap::new();
-        let mut entries: Vec<PathBuf> = std::fs::read_dir("/sys/class/leds").map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(sys).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
         entries.sort();
         for e in entries {
             let name = e.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -2088,8 +2235,14 @@ impl Leds {
         let clock_one_based = !clock.iter().any(|c| c.color == "g0") && clock.iter().any(|c| c.color == "g4");
         let mut ring = crate::led_midi::Strip::discover("fb0", "ring");
         let mut logo = crate::led_midi::Strip::discover("fb1", "logo");
+        if ring.is_none() && logo.is_none() && crate::hardware::station_model().id == "mini3pro" {
+            if let (Some(r), Some(l)) = (crate::led_midi::Strip::discover("fb1", "ring"), crate::led_midi::Strip::discover("fb0", "logo")) {
+                ring = Some(r);
+                logo = Some(l);
+            }
+        }
         if ring.is_some() && logo.is_some() {
-            let restored = ensure_midi_fb_triggers(Path::new("/sys/class/leds"));
+            let restored = ensure_midi_fb_triggers(sys);
             if restored > 0 {
                 log::info!("подсветка: восстановил триггеры ledfb ({restored})");
             }
@@ -2099,6 +2252,11 @@ impl Leds {
                 let name = c.path.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
                 !name.contains(":ring") && !name.contains(":logo")
             });
+        } else {
+            let restored = ensure_mini3_triggers(Path::new("/sys/class/leds"));
+            if restored > 0 {
+                log::info!("подсветка: вернул кольцо под управление ядра ({restored})");
+            }
         }
         // Кольцо могло остаться гореть от прошлого запуска (перезапуск посреди музыки) — гасим.
         if let Some(strip) = &mut ring { strip.clear(); }
@@ -2120,6 +2278,8 @@ impl Leds {
                 stopped: false,
                 chans,
                 mini1,
+                station2: station2::Panel::discover(),
+                station3: station3::Screen::discover(),
                 clock,
                 clock_one_based,
                 saved: HashMap::new(),
@@ -2165,7 +2325,8 @@ impl Leds {
                         face.small = initial.eye_style != "big";
                         face
                     },
-                    display: crate::led_midi::Display::discover().filter(|_| clock_one_based),
+                    // Display validates its own layout. Pickle digits start at 0, Midi at 1.
+                    display: crate::led_midi::Display::discover_at(sys),
                     ..Midi::default()
                 },
             }),
@@ -2183,6 +2344,8 @@ impl Leds {
                         if st.stopped {
                             st.restore_midi();
                             if let Some(mini1) = &mut st.mini1 { mini1.release(); }
+                            if let Some(panel) = &mut st.station2 { panel.release(); }
+                            if let Some(screen) = &mut st.station3 { screen.clear(); }
                             if let Some(display) = &mut st.midi.display { display.restore(); }
                             break;
                         }
@@ -2196,7 +2359,9 @@ impl Leds {
                             }
                             let clock_animation = st.midi.display.as_ref().is_some_and(|d| d.pending());
                             let scene = st.lamp.is_some() || st.ring_clip.is_some() || st.weather.is_some();
-                            if clock_animation || st.dialogue_face().is_some() || scene || st.mood.is_some() || (!st.muted && st.midi.music_active()) || st.midi.fading() {
+                            // В режиме Off продолжаем обновлять панель до конца затухания.
+                            let station2_exit = st.station2.as_ref().is_some_and(|p| p.exiting());
+                            if station2_exit || clock_animation || st.dialogue_face().is_some() || scene || st.mood.is_some() || (!st.muted && st.midi.music_active()) || st.midi.fading() {
                                 st.frame();
                                 let wait = st.next_frame_wait(crate::music_meter::FRAME);
                                 let (guard, _) = inner.wake.wait_timeout(st, wait).unwrap();
@@ -2204,7 +2369,7 @@ impl Leds {
                                 continue;
                             }
                             let auto = st.auto_dim && st.ambient.available();
-                            if auto || (st.clock_fn.is_some() && !st.clock.is_empty()) || (st.countdown_fn.is_some() && st.midi.ring.is_some())
+                            if auto || (st.clock_fn.is_some() && (!st.clock.is_empty() || st.station3.is_some())) || (st.countdown_fn.is_some() && st.midi.ring.is_some())
                                 || (st.arc_fn.is_some() && !st.chans.is_empty()) {
                                 st.frame();
                                 let now = Instant::now();
@@ -2227,13 +2392,19 @@ impl Leds {
                         }
                         let interval = if st.vol_flash.is_some() {
                             VOLUME_FRAME_INTERVAL
-                        } else if st.midi.ring.is_some() {
-                            // Миди: кольцо — 72 байта во фреймбуфер, можно рисовать плавно
+                        } else if st.midi.ring.is_some() || st.station2.is_some() {
+                            // Миди и Станция 2 выводят кадр одной записью во фреймбуфер.
                             Duration::from_millis(20)
                         } else {
                             Duration::from_millis(40)
                         };
-                        let wait = st.next_frame_wait(interval);
+                        let wait = if st.station2.is_some() {
+                            // Привязка к началу клипа, чтобы время записи и пробуждения не накапливалось.
+                            let phase = st.since.elapsed().as_nanos() % interval.as_nanos();
+                            interval - Duration::from_nanos(phase as u64)
+                        } else {
+                            st.next_frame_wait(interval)
+                        };
                         let (guard, _) = inner.wake.wait_timeout(st, wait).unwrap();
                         st = guard;
                     }
@@ -2248,7 +2419,8 @@ impl Leds {
     }
 
     pub fn hardware_status(&self) -> serde_json::Value {
-        let st = self.inner.st.lock().unwrap();
+        let mut st = self.inner.st.lock().unwrap();
+        let lit_pixels = st.station2.as_mut().and_then(station2::Panel::lit_pixels);
         let mut cover_rgb = Vec::new();
         if let Some(look) = st.midi.music.filter(|look| look.ring_enabled) {
             for rgb in look.colors.iter().take(look.count) {
@@ -2271,6 +2443,15 @@ impl Leds {
             "eyes_visible": st.midi.xfade.kind == Some(Shown::Face),
             "display_clip": st.midi.display.as_ref().and_then(|d| d.owner()).is_some(),
             "color_matrix": !st.matrix.is_identity(),
+            "station2_panel": st.station2.is_some(),
+            "station2_frames": st.station2.as_ref().map_or(0, |p| p.frames),
+            "station2_errors": st.station2.as_ref().map_or(0, |p| p.errors),
+            "station2_handoffs": st.station2.as_ref().map_or(0, |p| p.handoffs),
+            "station2_yielded": st.station2.as_ref().is_some_and(station2::Panel::yielded),
+            "station2_exiting": st.station2.as_ref().is_some_and(station2::Panel::exiting),
+            "station2_lit_pixels": lit_pixels,
+            "station3_clock": st.station3.is_some(),
+            "station3_errors": st.station3.as_ref().map_or(0, |s| s.errors),
             "mini1_ring": st.mini1.is_some(),
             "mini1_errors": st.mini1.as_ref().map_or(0, |r| r.errors),
             "light_sensor": st.ambient.available(),
@@ -2418,7 +2599,7 @@ impl Leds {
     pub fn flash_volume_step(&self, level: f64, dir: i64) {
         let mut st = self.inner.st.lock().unwrap();
         // Алиса сама рисует число и кольцо на каждое изменение громкости.
-        if st.firmware { return; }
+        if st.firmware || st.station2.is_some() { return; }
         st.vol_flash = Some(VolumeFlash::new(level, st.vol_flash, Instant::now()));
         st.vol_dir = dir;
         st.frame();
@@ -2860,6 +3041,9 @@ impl Inner {
             st.midi.face.small = s.eye_style != "big";
             st.auto_dim = s.auto_brightness;
         }
+        if force && mode == Mode::Off && st.mode == Mode::Off {
+            if let Some(panel) = &mut st.station2 { panel.release(); }
+        }
         if mode == st.mode || !st.available() || (st.off && mode != Mode::Off && !force) {
             return;
         }
@@ -2937,6 +3121,15 @@ impl Inner {
                 c.last = -1;
             }
             st.restore_triggers();
+            // При отключении подсветки в настройках гасим панель сразу.
+            let (exit_color, exit_dim) = (st.palette.get(previous), st.dim);
+            if let Some(panel) = &mut st.station2 {
+                if force {
+                    panel.release();
+                } else {
+                    panel.begin_exit(previous, exit_color, exit_dim);
+                }
+            }
             if let Some(mini1) = &mut st.mini1 {
                 mini1.release();
             }
@@ -3287,6 +3480,8 @@ mod tests {
                 ],
                 clock: vec![],
                 mini1: None,
+                station2: None,
+                station3: None,
                 clock_one_based: false,
                 saved: HashMap::new(),
                 idle_overlay: None,
@@ -3382,6 +3577,8 @@ mod tests {
                     }],
                     clock: vec![],
                     mini1: None,
+                    station2: None,
+                    station3: None,
                     clock_one_based: false,
                     saved: HashMap::new(),
                 idle_overlay: None,
@@ -3496,6 +3693,8 @@ mod tests {
             ],
             clock: vec![],
             mini1: None,
+            station2: None,
+            station3: None,
             clock_one_based: false,
             saved: HashMap::new(),
                 idle_overlay: None,
@@ -3601,6 +3800,8 @@ mod tests {
                     }],
                     clock: vec![],
                     mini1: None,
+                    station2: None,
+                    station3: None,
                     clock_one_based: false,
                     saved: HashMap::new(),
                     idle_overlay: None,
@@ -3700,6 +3901,8 @@ mod tests {
                     stopped: false,
                     chans: vec![],
                     mini1: None,
+                    station2: None,
+                    station3: None,
                     clock: vec![],
                     clock_one_based: false,
                     saved: HashMap::new(),
@@ -3783,6 +3986,28 @@ mod tests {
     }
 
     #[test]
+    fn mini3_ring_returns_to_kernel_after_a_leftover_red_frame() {
+        let raw = "[none] rfkill-any ledfb-logo ledfb-logo-sync";
+        assert_eq!(mini3_fb_trigger_fix("bergamot:red:logo0", raw), Some("ledfb-logo"));
+        assert_eq!(mini3_fb_trigger_fix("red:logo0", raw), Some("ledfb-logo"));
+        assert_eq!(mini3_fb_trigger_fix("logo:sync", raw), None);
+        assert_eq!(mini3_fb_trigger_fix("cucumber:red:logo0", raw), None);
+        assert_eq!(mini3_fb_trigger_fix("bergamot:red:logo0", "none [ledfb-logo]"), None);
+        assert_eq!(mini3_fb_trigger_fix("bergamot:red:logo0", "[none] timer"), None);
+
+        let dir = std::env::temp_dir().join(format!("jarvis-mini3-trig-{}", crate::settings::rand_hex(6)));
+        for (name, value) in [("bergamot_red_logo0", "25"), ("bergamot_blue_logo0", "0")] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("trigger"), raw).unwrap();
+            std::fs::write(dir.join(name).join("brightness"), value).unwrap();
+        }
+        assert_eq!(ensure_mini3_triggers(&dir), 2);
+        assert_eq!(std::fs::read_to_string(dir.join("bergamot_red_logo0/trigger")).unwrap(), "ledfb-logo");
+        assert_eq!(std::fs::read_to_string(dir.join("bergamot_red_logo0/brightness")).unwrap(), "0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ensure_midi_fb_triggers_reattaches_detached_ring_and_logo() {
         assert_eq!(
             midi_fb_trigger_fix("cucumber:red:ring0", "[none] rfkill-any ledfb-ring ledfb-logo"),
@@ -3794,6 +4019,9 @@ mod tests {
         );
         assert_eq!(midi_fb_trigger_fix("cucumber:green:ring1", "none [ledfb-ring]"), None);
         assert_eq!(midi_fb_trigger_fix("other:red:ring0", "[none] ledfb-ring"), None);
+        assert_eq!(midi_fb_trigger_fix("pickle:red:ring0", "[none] ledfb-ring"), Some("ledfb-ring"));
+        assert_eq!(midi_fb_trigger_fix("pickle:ring:sync0", "[none] ledfb-ring ledfb-ring-sync"), Some("ledfb-ring-sync"));
+        assert_eq!(midi_fb_trigger_fix("pickle:sync:clock", "[none] ledfb-ring"), None);
         assert_eq!(midi_fb_trigger_fix("cucumber:white:clock-a1", "[none] ledfb-ring"), None);
 
         let dir = std::env::temp_dir().join(format!("jarvis-midi-trig-{}", crate::settings::rand_hex(6)));
@@ -3868,6 +4096,8 @@ mod tests {
             stopped: false,
             chans: vec![],
             mini1: None,
+            station2: None,
+            station3: None,
             clock,
             clock_one_based: true,
             saved: HashMap::new(),
@@ -3907,6 +4137,115 @@ mod tests {
             alice_active_until: None,
             midi: Midi::default(),
         }
+    }
+
+    pub(super) fn station2_fixture() -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("station2-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir(&dir).unwrap();
+        let fb = dir.join("fb0");
+        std::fs::write(&fb, [9u8; 356]).unwrap();
+        for (attr, value) in [("name", "YNDX LED screen"), ("virtual_size", "89,1"), ("stride", "356"), ("bits_per_pixel", "32")] {
+            std::fs::write(dir.join(attr), format!("{value}\n")).unwrap();
+        }
+        (dir, fb)
+    }
+
+    #[cfg(unix)] // имя датчика с двоеточием
+    #[test]
+    fn station2_first_and_followup_listening_ignore_panel_light() {
+        let (dir, fb) = station2_fixture();
+        let sensor = dir.join("iio:device0");
+        std::fs::create_dir(&sensor).unwrap();
+        let lux = sensor.join("in_illuminance_input");
+        std::fs::write(&lux, "0.53").unwrap();
+        let mut st = state_with_clock(vec![]);
+        st.station2 = station2::Panel::open("station2", &dir, &fb);
+        st.ambient = crate::led_scene::Ambient::discover_in(&dir);
+        st.auto_dim = true;
+        st.palette.listening = color_rgbw("#00ff00", 45);
+        st.mode = Mode::Listening;
+        st.since = Instant::now();
+        st.frame();
+        let first = std::fs::read(&fb).unwrap();
+        assert_eq!(first[1], gamma_brightness(0.45 * 0.70, 255) as u8);
+        std::fs::write(&lux, "160").unwrap();
+        let now = Instant::now();
+        st.mode = Mode::Speaking;
+        st.frame();
+        for seconds in [1, 5] {
+            assert_eq!(st.ambient_dim(now + Duration::from_secs(seconds)), 0.70);
+        }
+        assert_eq!(st.ambient.lux(), Some(0.53));
+        st.mode = Mode::Listening;
+        st.since = Instant::now();
+        st.frame();
+        assert_eq!(std::fs::read(&fb).unwrap(), first);
+        st.station2.as_mut().unwrap().release();
+        st.mode = Mode::Off;
+        st.ambient_dim(now + Duration::from_secs(6));
+        assert_eq!(st.ambient_dim(now + Duration::from_secs(10)), 1.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn station2_validates_panel_and_returns_it_to_alice_after_dialogue() {
+        let (dir, fb) = station2_fixture();
+        let original = [9u8; 356];
+        let open = |model| station2::Panel::open(model, &dir, &fb);
+        assert!(open("midi").is_none());
+        for attr in ["name", "virtual_size", "stride", "bits_per_pixel"] {
+            let path = dir.join(attr);
+            let saved = std::fs::read(&path).unwrap();
+            std::fs::write(&path, "0").unwrap();
+            assert!(open("station2").is_none());
+            std::fs::write(path, saved).unwrap();
+        }
+        let mut st = state_with_clock(vec![]);
+        st.station2 = open("station2");
+        let leds = Leds {
+            inner: Arc::new(Inner {
+                st: Mutex::new(st),
+                wake: Condvar::new(),
+                source: Box::new(|| LedSettings {
+                    listening: "#ff0000".into(), brightness: 50, auto_brightness: false,
+                    ..crate::settings::default_led()
+                }),
+            }),
+        };
+        let read = || std::fs::read(&fb).unwrap();
+        assert!(leds.available());
+        assert!(!leds.music_available());
+        assert_eq!(leds.hardware_status()["station2_panel"], true);
+        assert_eq!(read(), original);
+        leds.set(Mode::Listening);
+        assert_eq!(&read()[..4], &[55, 0, 0, 0]);
+        leds.set(Mode::Thinking);
+        assert_ne!(read(), original);
+        leds.set(Mode::Speaking);
+        leds.set(Mode::Off);
+        assert_eq!(leds.hardware_status()["station2_exiting"], true);
+        assert_ne!(read(), [0; 356]);
+        leds.inner.st.lock().unwrap().station2.as_mut().unwrap()
+            .step_exit(Instant::now() + Duration::from_millis(60));
+        assert_eq!(read(), [0; 356]);
+        assert_eq!(leds.hardware_status()["station2_exiting"], false);
+        assert_eq!(leds.hardware_status()["station2_lit_pixels"], 0);
+        leds.set(Mode::Listening);
+        std::fs::write(&fb, [5u8; 356]).unwrap();
+        leds.set(Mode::Off);
+        leds.flash_volume(4);
+        assert_eq!(read(), [5u8; 356]);
+        leds.set(Mode::Listening);
+        leds.set(Mode::Off);
+        assert_eq!(leds.hardware_status()["station2_exiting"], true);
+        leds.inner.set_inner(Mode::Off, true);
+        assert_eq!(leds.hardware_status()["station2_exiting"], false);
+        assert_eq!(read(), [0; 356]);
+        leds.set(Mode::Listening);
+        leds.configure(&LedSettings { enabled: false, ..crate::settings::default_led() });
+        assert_eq!(read(), [0; 356]);
+        assert_eq!(leds.hardware_status()["station2_errors"], 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

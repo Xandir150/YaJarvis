@@ -5,8 +5,8 @@
 //! Код устройства и токен в панель и журнал не попадают.
 
 use super::{App, bad, reply};
-use axum::{extract::State, http::StatusCode, response::Response};
-use serde_json::{Map, Value, json};
+use axum::{Json, extract::State, http::StatusCode, response::Response};
+use serde_json::{Value, json};
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
@@ -85,9 +85,10 @@ async fn post(path: &str, form: &[(&str, &str)]) -> Result<Value, String> {
     response.json().await.map_err(|e| crate::net::short(&e))
 }
 
-pub async fn start(State(app): State<App>) -> Response {
-    if !app.data_dir.join("plugins/yandex-music/plugin.json").exists() {
-        return bad("Сначала установите плагин «Яндекс Музыка»");
+/// `label` и `voiceprint_id` — имя и голос нового аккаунта, как при входе по ссылке.
+pub async fn start(State(app): State<App>, Json(owner): Json<Value>) -> Response {
+    if app.plugins.music_provider("yandex-music").is_none() {
+        return bad("Установите и включите плагин «Яндекс Музыка» на странице «Плагины».");
     }
     let body = match post("/device/code", &[("client_id", CLIENT_ID), ("device_name", "Джарвис")]).await {
         Ok(body) => body,
@@ -100,7 +101,7 @@ pub async fn start(State(app): State<App>) -> Response {
         (login.code, login.url, login.error) = (code.user.clone(), code.url.clone(), String::new());
         login.attempt
     };
-    tokio::spawn(wait(app, code, attempt));
+    tokio::spawn(wait(app, code, attempt, owner));
     reply(StatusCode::OK, json!({"ok": true, "login": status()}))
 }
 
@@ -117,7 +118,7 @@ fn current(attempt: u64) -> bool {
     LOGIN.lock().unwrap().attempt == attempt
 }
 
-async fn wait(app: App, code: Code, attempt: u64) {
+async fn wait(app: App, code: Code, attempt: u64, owner: Value) {
     let deadline = Instant::now() + Duration::from_secs(code.lifetime);
     let mut pause = code.pause;
     let form = [
@@ -147,10 +148,7 @@ async fn wait(app: App, code: Code, attempt: u64) {
         return;
     }
     let error = match outcome {
-        Ok(token) => {
-            let settings: Map<String, Value> = [("token".to_string(), Value::String(token))].into_iter().collect();
-            app.plugins.set_settings("yandex-music", &settings).err()
-        }
+        Ok(token) => add_account(&app, token, &owner).await.err(),
         Err(why) => Some(why),
     };
     log::info!("Яндекс Музыка: вход по коду {}", if error.is_none() { "выполнен" } else { "не завершён" });
@@ -160,6 +158,18 @@ async fn wait(app: App, code: Code, attempt: u64) {
         login.url.clear();
         login.error = error.unwrap_or_default();
     }
+}
+
+/// Тем же путём, что и вход по ссылке: новый плагин добавит аккаунт к остальным, старый заменит единственный.
+async fn add_account(app: &App, token: String, owner: &Value) -> Result<(), String> {
+    let args = json!({"action": "add", "token": token, "label": owner["label"], "voiceprint_id": owner["voiceprint_id"]});
+    let response = super::music::yandex_music_accounts_post(State(app.clone()), Json(args)).await;
+    if response.status().is_success() {
+        return Ok(());
+    }
+    let body = axum::body::to_bytes(response.into_body(), 64 << 10).await.unwrap_or_default();
+    let error = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["error"].as_str().map(str::to_owned));
+    Err(error.unwrap_or_else(|| "Не удалось сохранить вход".into()))
 }
 
 #[cfg(test)]

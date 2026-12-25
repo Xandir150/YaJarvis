@@ -101,7 +101,7 @@ pub async fn hardware(State(app): State<App>) -> Response {
                          "connected_count":bt.connections_known.then_some(bt.connected.len()),
                          "phone_playing":eng.music.phone.playing(),
                          "phone_volume_pct":eng.music.phone.volume_percent()},
-            "mic":{"online":eng.mic.online(), "muted":muted, "external":eng.mic.is_external_override(),
+            "mic":{"online":eng.mic.online(), "delivery":eng.mic.delivery(), "muted":muted, "external":eng.mic.is_external_override(),
                    "gain_db":s.mic_gain_db, "boost_db":s.mic_boost_db, "levels_dbfs":levels},
             "vqe":vqe,
             "wake":{"enabled":s.wake_enabled, "sensitivity":s.wake_sensitivity,
@@ -1009,6 +1009,7 @@ pub(crate) struct ReportData {
     pub uptime_s: u64,
     pub no_alice: bool,
     pub mic_online: bool,
+    pub mic_delivery: String,
     pub mic_muted: bool,
     pub mic_why: String,
     pub mic_seen: String,
@@ -1078,6 +1079,7 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
     let _ = writeln!(out, "uptime_s: {}", data.uptime_s);
     let _ = writeln!(out, "no_alice: {}", data.no_alice);
     let _ = writeln!(out, "mic_online: {}", data.mic_online);
+    let _ = writeln!(out, "mic_delivery: {}", data.mic_delivery);
     let _ = writeln!(out, "mic_muted: {}", data.mic_muted);
     if !data.mic_why.is_empty() {
         let _ = writeln!(out, "mic_why: {}", redact_secrets(&data.mic_why, extra_secrets));
@@ -1252,8 +1254,8 @@ pub async fn report(State(app): State<App>) -> Response {
         ("keys".to_string(), keys_section(&app, &s)),
         ("network".to_string(), network_section(&app, &s)),
         ("plugins_detail".to_string(), plugins_section(&app)),
-        ("maintenance".to_string(), crate::maintenance::report_section(&app.data_dir)),
         ("saved_journal (переживает перезагрузку)".to_string(), crate::logkeep::tail(&app.data_dir, 200)),
+        ("maintenance".to_string(), crate::maintenance::report_section(&app.data_dir)),
         ("runtime".to_string(), runtime_section(&app, &s)),
         ("settings_all".to_string(), settings_section(&s)),
     ];
@@ -1296,6 +1298,7 @@ pub async fn report(State(app): State<App>) -> Response {
         uptime_s: app.started.elapsed().as_secs(),
         no_alice: app.data_dir.join("no-alice").exists() || s.standalone_no_alice,
         mic_online: app.engine.mic.online(),
+        mic_delivery: app.engine.mic.delivery().to_string(),
         mic_muted: app.engine.mic.is_muted(),
         mic_why: app.engine.mic.why(),
         mic_seen,
@@ -1558,6 +1561,7 @@ mod tests {
             uptime_s: 42,
             no_alice: false,
             mic_online: true,
+            mic_delivery: String::new(),
             mic_muted: false,
             mic_why: String::new(),
             mic_seen: "6 0 160".into(),
@@ -1635,6 +1639,7 @@ openai: [REDACTED]"));
             uptime_s: 42,
             no_alice: true,
             mic_online: true,
+            mic_delivery: String::new(),
             mic_muted: false,
             mic_why: String::new(),
             mic_seen: String::new(),

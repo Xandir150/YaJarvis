@@ -59,7 +59,6 @@ const ALARM_RETRIES: u8 = 3;
 const ALARM_RETRY_AFTER_S: i64 = 300;
 /// Будильник, опоздавший сильнее (колонка была выключена), не звонит — о нём сообщаем.
 const ALARM_MISSED_AFTER_S: i64 = 1800;
-
 pub const ALARM_VOICE_ONLY_REPLY: &str = "Этот будильник выключается только голосом.";
 
 fn default_alarm_volume() -> u8 {
@@ -169,6 +168,8 @@ pub struct Timers {
     st: Mutex<State>,
     missed: Mutex<Vec<Missed>>,
     on_reminder: OnceLock<OnReminder>,
+    /// Включены ли повторы невыключенного будильника (настройка `alarm_repeat`).
+    repeat_alarms: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// Что Джарвис скажет, когда придёт время напоминания.
@@ -203,6 +204,7 @@ impl Timers {
             path,
             st: Mutex::new(State { items, ringing: None, preview: None, clock_requested: None, retries: Default::default() }),
             on_reminder: OnceLock::new(),
+            repeat_alarms: OnceLock::new(),
         })
     }
 
@@ -261,6 +263,15 @@ impl Timers {
             format!("{when}{kind}: {}.", m.text.trim_end_matches(['.', '!', ' ']))
         }).collect::<Vec<_>>();
         Some(if lines.is_empty() { "Вы ничего не пропустили.".into() } else { format!("Вот что вы пропустили. {}", lines.join(" ")) })
+    }
+
+    /// Откуда узнавать, включены ли повторы. Не задано — выключены.
+    pub fn set_repeat_alarms(&self, f: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.repeat_alarms.set(Box::new(f));
+    }
+
+    fn repeats_alarms(&self) -> bool {
+        self.repeat_alarms.get().is_some_and(|f| f())
     }
 
     /// Новое напоминание: ядро заранее озвучивает его текст, чтобы в срок сказать сразу.
@@ -503,6 +514,7 @@ impl Timers {
     }
 
     fn take_due(&self, now_unix: i64, now_zoned: &jiff::Zoned, missed: &mut Vec<i64>) -> Option<Item> {
+        let repeats = self.repeats_alarms();
         let mut st = self.st.lock().unwrap();
         self.expire_ringing(&mut st, now_unix, RING_FOR);
         // A single player owns the signal. Leave simultaneous deadlines pending.
@@ -513,7 +525,7 @@ impl Timers {
                 .min_by_key(|(_, i)| i.deadline())?.0;
             let item = &mut st.items[idx];
             let fired = item.clone();
-            let late = item.kind == Kind::Alarm && now_unix - item.deadline() > ALARM_MISSED_AFTER_S;
+            let late = repeats && item.kind == Kind::Alarm && now_unix - item.deadline() > ALARM_MISSED_AFTER_S;
             // Очередной срок, а не повтор и не «отложить»: счётчик повторов начинается заново.
             let fresh = item.snooze_at.is_none();
             item.snooze_at = None;
@@ -540,11 +552,11 @@ impl Timers {
         }
     }
 
-    /// Отзвонивший своё сигнал умолкает; будильник при этом откладывается и повторяется.
+    /// Отзвонивший своё сигнал умолкает; будильник, если повторы включены, откладывается и звонит снова.
     fn expire_ringing(&self, st: &mut State, now_unix: i64, after: Duration) {
         if !st.ringing.as_ref().is_some_and(|(_, since)| since.elapsed() >= after) { return; }
         let Some((item, _)) = st.ringing.take() else { return };
-        if item.kind != Kind::Alarm { return; }
+        if item.kind != Kind::Alarm || !self.repeats_alarms() { return; }
         let done = st.retries.get(&item.id).copied().unwrap_or(0);
         if done >= ALARM_RETRIES {
             st.retries.remove(&item.id);
@@ -682,8 +694,9 @@ impl Timers {
         if items.is_empty() { return "Подходящих таймеров нет.".into(); }
         if action == "remaining" {
             self.show_item(&items[0]);
-            return items.iter().map(|i| format!("Таймер {}{} — осталось {}.",
-                i.label, if i.paused_s.is_some() { " на паузе" } else { "" },
+            return items.iter().map(|i| format!("Таймер{}{}{} — осталось {}.",
+                if i.label.is_empty() { "" } else { " " }, i.label,
+                if i.paused_s.is_some() { " на паузе" } else { "" },
                 format_duration_spoken_ru(i.remaining(now)))).collect::<Vec<_>>().join(" ");
         }
         if items.len() != 1 { return "Уточните название таймера.".into(); }
@@ -1841,6 +1854,7 @@ mod tests {
         let z = test_now();
         let mut now = z.timestamp().as_second();
         let t = Timers::open(&p);
+        t.set_repeat_alarms(|| true);
         let alarm = t.add_alarm(now, String::new(), vec![], DismissMode::Both, 0, true);
         for _ in 0..ALARM_RETRIES {
             assert_eq!(t.check_due(now, &z).unwrap().id, alarm.id);
@@ -1862,11 +1876,26 @@ mod tests {
     }
 
     #[test]
+    fn without_the_setting_alarm_rings_once_even_when_late() {
+        let p = std::env::temp_dir().join(format!("once-{}.json", rand_hex(6)));
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        let t = Timers::open(&p);
+        let alarm = t.add_alarm(now - 3 * 3600, String::new(), vec![], DismissMode::Both, 0, true);
+        assert_eq!(t.check_due(now, &z).unwrap().id, alarm.id);
+        t.expire_ringing(&mut t.st.lock().unwrap(), now, Duration::ZERO);
+        assert!(!t.is_ringing() && !t.get(&alarm.id).unwrap().active());
+        assert!(t.check_due(now + ALARM_RETRY_AFTER_S, &z).is_none());
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
     fn long_overdue_alarm_reports_instead_of_ringing() {
         let p = std::env::temp_dir().join(format!("missed-{}.json", rand_hex(6)));
         let z = test_now();
         let now = z.timestamp().as_second();
         let t = Timers::open(&p);
+        t.set_repeat_alarms(|| true);
         let alarm = t.add_alarm(now - 3 * 3600, String::new(), vec![], DismissMode::Both, 0, true);
         assert!(t.check_due(now, &z).is_none());
         assert!(!t.get(&alarm.id).unwrap().active());

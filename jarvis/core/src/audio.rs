@@ -30,6 +30,8 @@ pub struct Mic {
     subs: Mutex<HashMap<u64, SyncSender<Frame>>>,
     next: AtomicU64,
     seen: AtomicU64,
+    frames: AtomicU64,
+    opens: AtomicU64,
     muted: AtomicBool,
     external_until: AtomicU64,
     bt_changed: AtomicU64,
@@ -45,6 +47,8 @@ impl Mic {
             subs: Mutex::default(),
             next: AtomicU64::new(0),
             seen: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
+            opens: AtomicU64::new(0),
             muted: AtomicBool::new(false),
             external_until: AtomicU64::new(0),
             bt_changed: AtomicU64::new(0),
@@ -109,6 +113,16 @@ impl Mic {
     pub fn online(&self) -> bool {
         let last = self.seen.load(Ordering::Relaxed);
         last > 0 && now_ms().saturating_sub(last) < 3000
+    }
+
+    /// Счётчики приёма для диагностики: по ним видно, идёт ли звук от перехватчика прямо сейчас (#151).
+    pub fn delivery(&self) -> serde_json::Value {
+        let last = self.seen.load(Ordering::Relaxed);
+        serde_json::json!({
+            "frames": self.frames.load(Ordering::Relaxed),
+            "last_frame_ms": (last > 0).then(|| now_ms().saturating_sub(last)),
+            "socket_opens": self.opens.load(Ordering::Relaxed),
+        })
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -195,6 +209,7 @@ impl Mic {
         }
         let f: Frame = pcm.into();
         self.seen.store(now_ms(), Ordering::Relaxed);
+        self.frames.fetch_add(1, Ordering::Relaxed);
         let mut subs = self.subs.lock().unwrap();
         subs.retain(|_, tx| !matches!(tx.try_send(f.clone()), Err(TrySendError::Disconnected(_))));
     }
@@ -223,6 +238,7 @@ impl Mic {
         }
         let _ = std::fs::remove_file(&self.path);
         let sock = UnixDatagram::bind(&self.path)?;
+        self.opens.fetch_add(1, Ordering::Relaxed);
         // maind пишет от root, но на других прошивках может быть другой пользователь
         let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o666));
         let mut buf = [0u8; 4096];
@@ -390,6 +406,11 @@ struct Playing {
     skipped: f64,
 }
 
+/// Синтез может отдать всю фразу сразу. Очередь ограничена и по числу кусков, и по длительности:
+/// если динамик завис, память не растёт без предела.
+const PLAY_QUEUE_CHUNKS: usize = 4096;
+const PLAY_QUEUE_SECS: usize = 60;
+
 impl Drop for Playing {
     fn drop(&mut self) {
         self.exited.store(true, Ordering::Release);
@@ -551,7 +572,7 @@ impl Player {
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().unwrap();
         shrink_pipe(&stdin);
-        let (tx, rx) = sync_channel::<Vec<u8>>(512);
+        let (tx, rx) = sync_channel::<Vec<u8>>(PLAY_QUEUE_CHUNKS);
         let queued = Arc::new(AtomicUsize::new(0));
         let exited = Arc::new(AtomicBool::new(false));
         let pump_reference = (role == crate::bluetooth::AudioRole::Voice && bt_pcm.is_none())
@@ -655,6 +676,9 @@ impl Player {
         }
         let q = p.queue.as_ref().ok_or("плеер закрыт")?;
         let len = b.len();
+        if p.queued.load(Ordering::Relaxed) + len > p.out_bps * PLAY_QUEUE_SECS {
+            return Err("плеер не успевает");
+        }
         p.queued.fetch_add(len, Ordering::Relaxed);
         if q.try_send(b).is_err() {
             p.queued.fetch_sub(len, Ordering::Relaxed);
@@ -708,17 +732,11 @@ impl Player {
         self.write(pcm)
     }
 
-    /// Сколько отданного звука ещё ждёт своей очереди.
-    pub fn queued(&self) -> Duration {
-        self.cur.lock().unwrap().as_ref().map_or(Duration::ZERO, |p| {
+    /// Сколько звука ещё ждёт в очереди к динамику.
+    pub fn lag(&self) -> Duration {
+        self.cur.lock().unwrap().as_ref().filter(|p| !p.exited.load(Ordering::Acquire)).map_or(Duration::ZERO, |p| {
             Duration::from_secs_f64(p.queued.load(Ordering::Relaxed) as f64 / p.out_bps as f64)
         })
-    }
-
-    /// Доиграть всё до конца, сколько бы ни накопилось. Синтез отдаёт фразу быстрее, чем она звучит, и постоянный срок
-    /// [`Player::finish`] обрывал длинные. «Стоп» и кнопка прерывают как обычно; `margin` — на зависший вывод.
-    pub fn drain(&self, margin: Duration) {
-        self.finish(self.queued() + margin);
     }
 
     /// Доиграть то, что уже отдано, и закрыть.
@@ -1254,30 +1272,6 @@ mod tests {
                 assert!(result.unwrap_err().to_string().contains("exit status: 1"));
             }
         }
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn drain_waits_for_all_queued_speech() {
-        use std::{fs, os::unix::fs::PermissionsExt, time::{Duration, Instant}};
-        let dir = std::env::temp_dir().join(format!("jarvis-drain-{}", crate::settings::rand_hex(6)));
-        fs::create_dir(&dir).unwrap();
-        let (helper, played) = (dir.join("mini1-pcm"), dir.join("played"));
-        // играет медленно: кусок в 9600 байт (0,1 с при 48 кГц) каждые 0,1 с
-        let script = format!("#!/bin/sh\nwhile [ \"$(head -c 9600 | tee -a '{}' | wc -c)\" -gt 0 ]; do sleep 0.1; done\n", played.display());
-        fs::write(&helper, script).unwrap();
-        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-        let player = super::Player::new(&dir, Box::new(|| 50), Box::new(|| 1.0));
-        player.start(48000).unwrap();
-        for _ in 0..20 {
-            player.write(&[1000; 4800]).unwrap();
-        }
-        assert!(player.queued() > Duration::from_secs(1), "{:?}", player.queued());
-        let started = Instant::now();
-        player.drain(Duration::from_secs(1));
-        assert!(started.elapsed() > Duration::from_millis(1500), "{:?}", started.elapsed());
-        assert_eq!(fs::metadata(&played).unwrap().len(), 20 * 9600, "фраза доиграна целиком");
         fs::remove_dir_all(dir).unwrap();
     }
 

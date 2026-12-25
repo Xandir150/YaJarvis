@@ -1,6 +1,6 @@
 //! Ночное обслуживание. Раз за ночь, пока колонка молчит и ничего не играет: копия настроек на самой
 //! колонке, самопроверка и подъём упавших плагинов. Ничего не говорит и не издаёт звуков.
-//! Отключить: файл `no-maintenance` в папке данных. Итог: `maintenance.json` и раздел отчёта диагностики.
+//! По умолчанию выключено (настройка `maintenance`, Настройки → Система). Итог: `maintenance.json` и раздел отчёта диагностики.
 //! В копии есть ключи и токены, поэтому она лежит только на колонке (права 600) и никуда не отправляется.
 
 use crate::{
@@ -152,10 +152,10 @@ pub fn spawn(app: &App) {
 }
 
 async fn tick(app: &App) {
-    if app.data_dir.join("no-maintenance").exists() {
+    let (enabled, night) = app.store.with(|s| (s.maintenance, s.night.clone()));
+    if !enabled {
         return;
     }
-    let night = app.store.with(|s| s.night.clone());
     let Some(date) = night_of(app.store.now().datetime(), window(&night)) else { return };
     if last(&app.data_dir).night == date.to_string() {
         return;
