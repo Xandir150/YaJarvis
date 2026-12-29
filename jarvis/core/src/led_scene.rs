@@ -174,6 +174,16 @@ pub enum Lamp {
 }
 
 impl Lamp {
+    pub const ALL: &[Lamp] = &[Lamp::Night, Lamp::Lava, Lamp::Candle];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Lamp::Night => "night",
+            Lamp::Lava => "lava",
+            Lamp::Candle => "candle",
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Lamp::Night => "ночник",
@@ -203,12 +213,32 @@ impl Lamp {
 pub struct LampShow {
     pub lamp: Lamp,
     start: Instant,
+    refreshed: Instant,
     ring: Option<Arc<LedPattern>>,
+    /// До этих пор кольцо у Алисы.
+    lent: Option<Instant>,
 }
 
 impl LampShow {
     pub fn new(lamp: Lamp) -> Self {
-        Self { lamp, start: Instant::now(), ring: system_pattern(&format!("ring/{}", lamp.file())) }
+        let now = Instant::now();
+        Self { lamp, start: now, refreshed: now, ring: system_pattern(&format!("ring/{}", lamp.file())), lent: None }
+    }
+
+    /// Кольцо понадобилось Алисе на `time`. `None` — она закончила.
+    pub fn lend(&mut self, time: Option<Duration>, now: Instant) {
+        self.lent = time.map(|time| (now + time).max(self.lent.unwrap_or(now)));
+    }
+
+    pub fn lent(&self, now: Instant) -> bool {
+        self.lent.is_some_and(|until| now < until)
+    }
+
+    /// Прошла секунда с прошлого раза.
+    pub fn refresh(&mut self, now: Instant) -> bool {
+        let due = now.saturating_duration_since(self.refreshed) >= Duration::from_secs(1);
+        if due { self.refreshed = now; }
+        due
     }
 
     /// Кадр лампы (цвета прошивки, до калибровки): кольцо и кнопка сверху.
@@ -228,17 +258,20 @@ impl LampShow {
     }
 }
 
-/// Своя лава-лампа, если в прошивке нет: три тёплых пятна медленно плывут и перетекают.
+/// Своя лава-лампа, если в прошивке нет: по тлеющему кругу медленно плывут яркие пятна, и цвета
+/// понемногу меняются. Как и у Алисы, она нигде не гаснет, иначе на шести светодиодах видны дыры.
 fn lava(t: f64) -> [Rgb; RING] {
-    let blobs = [(0.031, 0.0, 330.0), (-0.023, 2.1, 15.0), (0.017, 4.4, 285.0)];
+    let turn = |period: f64, phase: f64| (2.0 * PI * t / period + phase).sin();
+    let blobs = [(0.031, 0.0, -15.0), (-0.023, 2.1, 0.0), (0.017, 4.4, 15.0)];
+    // Пятна — от розового до оранжевого, фон — от синего до малинового.
+    let (warm, deep) = (355.0 + 35.0 * turn(83.0, 0.0), 275.0 + 35.0 * turn(127.0, 1.0));
+    let glow = crate::led_midi::vivid(deep).map(|v| v * (0.62 + 0.08 * turn(19.0, 0.0)));
     std::array::from_fn(|i| {
         let pos = i as f64 / RING as f64;
-        blobs.iter().fold([0.0; 3], |acc, &(speed, phase, hue)| {
+        blobs.iter().fold(glow, |under, &(speed, phase, shade)| {
             let centre = (phase / (2.0 * PI) + speed * t + 0.08 * (t * 0.11 + phase).sin()).rem_euclid(1.0);
             let d = (pos - centre).abs().min(1.0 - (pos - centre).abs());
-            let k = (-(d / 0.11).powi(2)).exp();
-            let c = crate::led_midi::spectrum(hue + 20.0 * (t * 0.05 + phase).sin());
-            std::array::from_fn(|n| (acc[n] + c[n] * k).min(1.0))
+            crate::led_midi::blend(under, crate::led_midi::vivid(warm + shade), (-(d / 0.11).powi(2)).exp())
         })
     })
 }
@@ -253,8 +286,8 @@ fn candle(t: f64) -> [Rgb; RING] {
     })
 }
 
-/// Голосовая команда лампы: Some(Some(лампа)) — включить, Some(None) — выключить.
-pub fn lamp_command(text: &str) -> Option<Option<Lamp>> {
+/// Голосовая команда лампы: какая лампа и включить ли её.
+pub fn lamp_command(text: &str) -> Option<(Lamp, bool)> {
     let t = crate::fastcmd::norm_text(text);
     let mut words = t.trim_end_matches(" пожалуйста").split_whitespace()
         .skip_while(|w| matches!(*w, "джарвис" | "jarvis" | "gratis" | "алиса" | "эй" | "слушай" | "ну" | "пожалуйста"));
@@ -271,7 +304,7 @@ pub fn lamp_command(text: &str) -> Option<Option<Lamp>> {
         "свечу" | "свечку" | "свеча" | "свечка" => Lamp::Candle,
         _ => return None,
     };
-    Some(on.then_some(lamp))
+    Some((lamp, on))
 }
 
 // ---------------------------------------------------------------- клипы кольца
@@ -403,10 +436,42 @@ pub struct ClockAnim {
 
 impl ClockAnim {
     pub fn decode(packed: &[u8]) -> Option<Self> {
+        Self::parse(&Self::unpack(packed)?)
+    }
+
+    fn unpack(packed: &[u8]) -> Option<Vec<u8>> {
         use std::io::Read;
         let mut raw = vec![];
         ruzstd::decoding::StreamingDecoder::new(&mut &packed[..]).ok()?.read_to_end(&mut raw).ok()?;
-        Self::parse(&raw)
+        Some(raw)
+    }
+
+    /// То же для часов Мини 2.
+    pub fn mini2(packed: &[u8]) -> Option<Self> {
+        Self::parse_mini2(&Self::unpack(packed)?)
+    }
+
+    /// Кадр Мини 2 — 35 байт: флаг начала, 28 сегментов цифр (a..g подряд), две точки двоеточия,
+    /// черта между ними, градус и длительность в мс двумя байтами.
+    pub fn parse_mini2(raw: &[u8]) -> Option<Self> {
+        if raw.is_empty() || raw.len() % 35 != 0 {
+            return None;
+        }
+        let frames: Vec<(Frame, u32)> = raw.chunks_exact(35).map(|f| {
+            let mut frame = [0u8; crate::led_midi::SEGMENTS.len()];
+            for (n, place) in (0..28).chain([36, 41, 28, 44]).enumerate() {
+                let v = f[1 + n];
+                // Слабое свечение в конце затухания не теряем.
+                frame[place] = (((u32::from(v) * 100 + 127) / 255) as u8).max(u8::from(v > 0));
+            }
+            (frame, u32::from(u16::from_be_bytes([f[33], f[34]])).max(1))
+        }).collect();
+        let total_ms = frames.iter().map(|(_, ms)| ms).sum();
+        Some(Self { frames, total_ms })
+    }
+
+    pub fn lasts(&self) -> Duration {
+        Duration::from_millis(u64::from(self.total_ms))
     }
 
     pub fn parse(raw: &[u8]) -> Option<Self> {
@@ -589,6 +654,27 @@ pub fn temperature_frame(t: i32, level: u8) -> Frame {
 mod tests {
 
     #[test]
+    fn mini2_clock_animation_runs_from_the_edges_to_the_middle() {
+        // Первые кадры «слушаю»: крайние черты, потом средние, потом середина.
+        let frame = |lit: &[usize]| {
+            let mut f = [0u8; 35];
+            for &i in lit { f[i] = 223; }
+            f[34] = 20;
+            f
+        };
+        let mut raw = [frame(&[7, 28]), frame(&[7, 14, 21, 28]), frame(&[31])].concat();
+        raw[2 * 35 + 33] = 1; // 276 мс
+        let anim = super::ClockAnim::parse_mini2(&raw).unwrap();
+        let lit = |t: f64| SEGMENTS.iter().zip(anim.frame_at(t)).filter(|(_, v)| *v > 0).map(|(n, _)| *n).collect::<Vec<_>>();
+        assert_eq!(lit(0.01), ["g1", "g4"]);
+        assert_eq!(lit(0.03), ["g1", "g2", "g3", "g4"]);
+        assert_eq!(lit(0.1), ["h1"], "черта между цифрами");
+        assert_eq!(lit(0.32), ["g1", "g4"], "по кругу");
+        assert_eq!(anim.lasts(), std::time::Duration::from_millis(316));
+        assert!(super::ClockAnim::parse_mini2(&raw[1..]).is_none());
+    }
+
+    #[test]
     fn alice_clock_animation_maps_digit_blocks() {
         // кадр волны «будильник»: байты 11, 12 — b и c второй цифры, 23, 24 — e и f третьей
         let mut raw = vec![0u8; 96];
@@ -634,15 +720,16 @@ mod tests {
 
     #[test]
     fn lamp_commands() {
-        assert_eq!(lamp_command("Джарвис включи ночник"), Some(Some(Lamp::Night)));
-        assert_eq!(lamp_command("gratis Включи ночник."), Some(Some(Lamp::Night)));
-        assert_eq!(lamp_command("Эй, Jarvis, включи, пожалуйста, ночной свет."), Some(Some(Lamp::Night)));
+        assert_eq!(lamp_command("Джарвис включи ночник"), Some((Lamp::Night, true)));
+        assert_eq!(lamp_command("gratis Включи ночник."), Some((Lamp::Night, true)));
+        assert_eq!(lamp_command("Эй, Jarvis, включи, пожалуйста, ночной свет."), Some((Lamp::Night, true)));
         assert_eq!(lamp_command("Включи ночной режим"), None);
         assert_eq!(lamp_command("Не включи ночник"), None);
-        assert_eq!(lamp_command("включи лава лампу"), Some(Some(Lamp::Lava)));
-        assert_eq!(lamp_command("включи лавалампу"), Some(Some(Lamp::Lava)));
-        assert_eq!(lamp_command("выключи ночник"), Some(None));
-        assert_eq!(lamp_command("зажги свечу"), Some(Some(Lamp::Candle)));
+        assert_eq!(lamp_command("включи лава лампу"), Some((Lamp::Lava, true)));
+        assert_eq!(lamp_command("Включи лава-лампу"), Some((Lamp::Lava, true)));
+        assert_eq!(lamp_command("включи лавалампу"), Some((Lamp::Lava, true)));
+        assert_eq!(lamp_command("выключи ночник"), Some((Lamp::Night, false)));
+        assert_eq!(lamp_command("зажги свечу"), Some((Lamp::Candle, true)));
         assert_eq!(lamp_command("включи свет в зале"), None);
         assert_eq!(lamp_command("включи лампу"), None);
     }
@@ -734,7 +821,12 @@ mod tests {
     fn own_swipe_and_lava_light_up() {
         let s = own_swipe(true);
         assert_eq!(s.frames.len(), 30);
-        assert!(lava(3.0).iter().flatten().any(|&v| v > 0.3));
+        for second in 0..400 {
+            let (now, next) = (lava(f64::from(second)), lava(f64::from(second) + 0.05));
+            let bright = now.map(|px| px.into_iter().fold(0.0, f64::max));
+            assert!(bright.iter().all(|&v| v > 0.35) && bright.iter().any(|&v| v > 0.8), "{second} с: {bright:?}");
+            assert!(now.iter().flatten().zip(next.iter().flatten()).all(|(a, b)| (a - b).abs() < 0.05), "течёт без рывков");
+        }
         let f = ringing_frame(0.3, None);
         assert!(f.iter().any(|&v| v > 30));
     }

@@ -1,6 +1,8 @@
 // Плагины: данные и действия (поставить, обновить, включить, настроить, удалить).
 // Своей страницы у плагинов больше нет — они живут на странице «Подключения» рядом с сервисами (connections.js).
 import { writable } from "svelte/store";
+import { ask } from "#helpers/ask.js";
+import { approved as plApproved } from "#helpers/pluginApproval.js";
 import { ICONS, act, api, icon, toast, upload } from "#helpers/core.js";
 import { S } from "./panelState.js";
 import { pluginNav } from "#helpers/preferences.js";
@@ -16,9 +18,18 @@ export const PL_KIND = { lua: "Lua", rust: "Плагин", module: "Расшир
 // Своя иконка установленного плагина (icon: "icon.svg"): одноцветная, красится цветом текста.
 // Маска в атрибутах SVG, а не в style: CSP панели запрещает встроенные стили.
 let maskSeq = 0;
-export const plIcon = (n, id = "") => typeof n === "string" && /^[a-z0-9_-]{1,32}\.svg$/.test(n) && id
-  ? ((mask) => `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><mask id="${mask}" mask-type="alpha"><image href="/api/plugins/${encodeURIComponent(id)}/icon" width="24" height="24"/></mask><rect width="24" height="24" fill="currentColor" stroke="none" mask="url(#${mask})"/></svg>`)("pl-mask-" + ++maskSeq)
+const ownIcon = (n) => typeof n === "string" && /^[a-z0-9_-]{1,32}\.svg$/.test(n);
+const maskedIcon = (id, mask) => `<mask id="${mask}" mask-type="alpha"><image href="/api/plugins/${encodeURIComponent(id)}/icon" width="24" height="24"/></mask><rect width="24" height="24" fill="currentColor" stroke="none" mask="url(#${mask})"/>`;
+export const plIcon = (n, id = "") => ownIcon(n) && id
+  ? `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true">${maskedIcon(id, "pl-mask-" + ++maskSeq)}</svg>`
   : icon(ICONS[n] ? n : "puzzle");
+// Меню и поиск рисуют значок по имени, поэтому своя иконка регистрируется как ещё одно имя.
+function navIcon(p) {
+  if (!ownIcon(p.icon)) return ICONS[p.icon] ? p.icon : "puzzle";
+  const name = "plugin:" + p.id;
+  Object.defineProperty(ICONS, name, { configurable: true, enumerable: true, get: () => maskedIcon(p.id, "pl-mask-" + ++maskSeq) });
+  return name;
+}
 export const plSize = (b) => (b < 1048576 ? `${Math.max(1, Math.round(b / 1024))} КБ` : `${(b / 1048576).toFixed(1).replace(".", ",")} МБ`);
 
 export async function plLoad() {
@@ -44,7 +55,7 @@ function syncNav() {
       }),
   );
   pluginNav.set(installed.map((p) => [
-    "Плагины", p.name || p.id, "/plugins/" + encodeURIComponent(p.id), ICONS[p.icon] ? p.icon : "puzzle", (p.description || "") + " " + p.id, plHasUpdate(p),
+    "Плагины", p.name || p.id, "/plugins/" + encodeURIComponent(p.id), navIcon(p), (p.description || "") + " " + p.id, plHasUpdate(p),
   ]).sort((a, b) => a[1].localeCompare(b[1], "ru")));
 }
 
@@ -166,16 +177,10 @@ export function plState(x) {
   return p.running ? { cls: "ok", text: "работает" } : { cls: "warn", text: "запускается" };
 }
 
-export const plWarned = () => !!(PL.data?.warned || S.settings.plugins_warned);
-export async function plMarkWarned() {
-  await api("POST", "/api/plugins/warned").catch(() => {});
-  if (PL.data) PL.data.warned = true;
-  S.settings.plugins_warned = true;
-}
-
 export async function plInstall(repo, id, then) {
   await act(null, async () => {
-    const r = await api("POST", "/api/plugins/install", { repo, id });
+    const r = await plApproved((approved) => api("POST", "/api/plugins/install", { repo, id, approved, ask: true }));
+    if (!r) return;
     if (r.restarting && !await waitModuleChange()) return;
     await verifyInstall([r.plugin], r.reboot_from);
     toast(`«${r.plugin?.name || id}» установлен`);
@@ -187,7 +192,8 @@ export async function plUpdate(btn, id, then) {
   const p = plInstalled(id);
   if (!p || !plHasUpdate(p)) return;
   await act(btn, async () => {
-    const r = await api("POST", "/api/plugins/install", updateRequest(p));
+    const r = await plApproved((approved) => api("POST", "/api/plugins/install", { ...updateRequest(p), approved }));
+    if (!r) return;
     await verifyInstall([r.plugin], r.reboot_from);
     await then?.();
     toast(r.changed ? "Плагин обновлён" : "Уже установлена актуальная версия");
@@ -198,6 +204,12 @@ export async function plUpdateAll(then) {
   const plugins = plUpdateCandidates();
   await act(null, async () => {
     const r = await api("POST", "/api/plugins/update-all", plugins.map(updateRequest));
+    // Новые версии, которым нужно больше доступа, ждут решения по одной.
+    for (const id of r.consent || []) {
+      const p = plugins.find((plugin) => plugin.id === id);
+      const one = await plApproved((approved) => api("POST", "/api/plugins/install", { ...updateRequest(p), approved }));
+      if (one?.changed) { r.updated.push(one.plugin); r.reboot_from ||= one.reboot_from; }
+    }
     await verifyInstall(r.updated, r.reboot_from);
     await then?.();
     const summary = `Обновлено плагинов: ${r.updated.length}`;
@@ -240,9 +252,11 @@ export async function plSave(btn, id, vals, then) {
 
 export async function plRemove(btn, id, then) {
   const p = plInstalled(id);
-  const kept = ["home", "vpn", "youtube"].includes(p?.id) ? " Вход в аккаунты и ключи останутся на колонке." : "";
+  const data = ["home", "vpn", "youtube"].includes(p?.id)
+    ? "Его настройки и сохранённое в нём сотрутся. Вход в аккаунты и ключи останутся на колонке."
+    : "Настройки, токены и всё, что в нём сохранено (например, список), сотрутся: после новой установки их придётся вводить заново.";
   const linked = p?.kind === "module" ? " Код будет освобождён после перехода на точную сборку без этого модуля. Колонка применит её автоматически, если она есть в релизе и автообновление включено." : "";
-  if (!confirm(`Удалить плагин «${p?.name || id}» вместе с его отдельными настройками и данными?${kept}${linked}`)) return;
+  if (!await ask(`Удалить плагин «${p?.name || id}»? ${data}${linked}`)) return;
   await act(btn, async () => { const r = await api("DELETE", `/api/plugins/${encodeURIComponent(id)}`); if (r.restarting && !await waitModuleChange()) return; await plLoad(); await then?.(); }, "Плагин удалён");
 }
 
@@ -259,5 +273,11 @@ async function waitModuleChange() {
 }
 
 export async function plUpload(file, then) {
-  await act(null, async () => { const r = await upload("POST", "/api/plugins/upload", file); await verifyInstall([r.plugin], r.reboot_from); toast(`«${r.plugin?.name}» установлен`); await then?.(r.plugin); });
+  await act(null, async () => {
+    const r = await plApproved((approved) => upload("POST", "/api/plugins/upload?approved=" + approved, file));
+    if (!r) return;
+    await verifyInstall([r.plugin], r.reboot_from);
+    toast(`«${r.plugin?.name}» установлен`);
+    await then?.(r.plugin);
+  });
 }

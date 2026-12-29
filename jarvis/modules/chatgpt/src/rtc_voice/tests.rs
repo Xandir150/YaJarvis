@@ -24,6 +24,40 @@ fn legacy_user_transcripts_with_deltas_are_still_finalized_by_added() {
 }
 
 #[test]
+fn client_delegations_are_consumed_once_across_wire_formats() {
+    let mut seen = std::collections::HashSet::new();
+    let item = json!({
+        "type": "delegation", "target": "client", "id": "d1",
+        "content": [{"type":"input_text","text":"Какой "}, {"text":"сегодня день?"}]
+    });
+    let request = json!({"type":"delegation.created", "item":item});
+    assert_eq!(take_delegation(&request, &mut seen), Some(("d1".into(), "Какой сегодня день?".into())));
+    let replay = json!({"type":"session.delegation.created", "delegation":item});
+    assert_eq!(take_delegation(&replay, &mut seen), None);
+    let legacy = json!({"type":"delegation.created", "id":"d2", "content":[{"text":"Вопрос"}]});
+    assert_eq!(take_delegation(&legacy, &mut seen), Some(("d2".into(), "Вопрос".into())));
+    let wrapped = json!({"type":"session.delegation.created", "delegation":{"id":"d3","content":[{"text":"Ещё"}]}});
+    assert_eq!(take_delegation(&wrapped, &mut seen), Some(("d3".into(), "Ещё".into())));
+}
+
+#[test]
+fn invalid_or_other_delegations_do_not_claim_an_id() {
+    let mut seen = std::collections::HashSet::new();
+    for item in [
+        json!({"id":"d", "target":"server", "content":[{"text":"skip"}]}),
+        json!({"id":"d", "type":"message", "content":[{"text":"skip"}]}),
+        json!({"id":" ", "content":[{"text":"skip"}]}),
+        json!({"id":"d", "content":[{"text":"  "}]}),
+        json!({"id":"d", "content":[]}),
+    ] {
+        assert_eq!(take_delegation(&json!({"type":"delegation.created","item":item}), &mut seen), None);
+    }
+    assert!(seen.is_empty());
+    let valid = json!({"type":"delegation.created", "item":{"id":"d","content":[{"text":"ok"}]}});
+    assert_eq!(take_delegation(&valid, &mut seen), Some(("d".into(), "ok".into())));
+}
+
+#[test]
 fn uses_the_high_quality_bitrate_but_respects_the_remote_limit() {
     assert_eq!(audio_bitrate("m=audio 9 UDP/TLS/RTP/SAVPF 111\na=fmtp:111 useinbandfec=1"), 64_000);
     assert_eq!(audio_bitrate("m=audio 9 UDP/TLS/RTP/SAVPF 111\na=fmtp:111 minptime=10; maxaveragebitrate = 32000\r\n"), 32_000);
@@ -462,8 +496,23 @@ async fn direct_voice_reaches_a_tcp_only_peer_with_udp_enabled() {
     call_mode(json!({}), false, false, true).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forced_tcp_uses_tcp_with_a_peer_that_also_offers_udp() {
+    call_mode(json!({"voice_transport": "tcp"}), false, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forced_udp_uses_udp_with_a_peer_that_also_offers_tcp() {
+    call_mode(json!({"voice_transport": "udp"}), false, false, false).await;
+}
+
 async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
     tokio::time::timeout(Duration::from_secs(25),async{
+        let transport = match network["voice_transport"].as_str() {
+            Some("tcp") => Some("tcp"),
+            Some("udp") => Some("udp"),
+            _ => None,
+        };
         let tcp_only = remote_tcp || (network["socks"].is_string() && network["udp"] == false);
         let (events,event_rx)=tokio::sync::mpsc::channel(128);let mut event_rx=event_rx;
         let reports=Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));let stats=reports.clone();
@@ -477,7 +526,7 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
         let (channels,mut channel_rx)=tokio::sync::mpsc::channel(1);let (audio,mut audio_rx)=tokio::sync::mpsc::channel(32);
         let gathered=Arc::new(tokio::sync::Notify::new());let handler=Arc::new(PeerHandler{gathered:gathered.clone(),channel:channels,audio});
         let mut media=MediaEngine::default();media.register_codec(RTCRtpCodecParameters{rtp_codec:RTCRtpCodec{mime_type:"audio/opus".into(),clock_rate:48000,channels:2,sdp_fmtp_line:"minptime=10;useinbandfec=1".into(),rtcp_feedback:vec![]},payload_type:111,..Default::default()},RtpCodecKind::Audio).unwrap();
-        let remote:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_media_engine(media).with_handler(handler).with_runtime(Arc::new(webrtc::runtime::TokioRuntime)).with_udp_addrs(if tcp_only { Vec::<String>::new() } else { vec!["0.0.0.0:0".into()] }).with_tcp_addrs(if remote_tcp { vec!["0.0.0.0:0".into()] } else if tcp_only { vec!["127.0.0.1:0".into()] } else { Vec::<String>::new() }).build().await.unwrap());
+        let remote:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_media_engine(media).with_handler(handler).with_runtime(Arc::new(webrtc::runtime::TokioRuntime)).with_udp_addrs(if tcp_only { Vec::<String>::new() } else { vec!["0.0.0.0:0".into()] }).with_tcp_addrs(if remote_tcp || transport.is_some() { vec!["0.0.0.0:0".into()] } else if tcp_only { vec!["127.0.0.1:0".into()] } else { Vec::<String>::new() }).build().await.unwrap());
         let remote_ssrc=0x54455354;
         let remote_codec=RTCRtpCodec{mime_type:"audio/opus".into(),clock_rate:48000,channels:2,sdp_fmtp_line:"minptime=10;useinbandfec=1".into(),rtcp_feedback:vec![]};
         let remote_track=Arc::new(TrackLocalStaticSample::new(Instant::now(),MediaStreamTrack::new("peer".into(),"audio".into(),"peer".into(),RtpCodecKind::Audio,vec![RTCRtpEncodingParameters{rtp_coding_parameters:RTCRtpCodingParameters{ssrc:Some(remote_ssrc),..Default::default()},codec:remote_codec,..Default::default()}])).unwrap());
@@ -503,7 +552,10 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
                 assert_eq!(body["instant_connect"], true);
                 assert!(body.get("session").is_none());
             } else {
+                assert_eq!(body["session"]["delegation"]["type"], "client");
+                assert_eq!(body["session"]["instructions"], "You are Jarvis");
                 assert_eq!(body["session"]["initial_items"][0]["role"],"developer");
+                assert_eq!(body["session"]["initial_items"][0]["content"][0]["text"], "You are Jarvis");
                 assert_eq!(body["session"]["model"], model);
                 assert_eq!(body["session"]["audio"]["output"]["voice"], "aube");
             }
@@ -512,7 +564,18 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
                 socket.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rejection}", rejection.len()).as_bytes()).await.unwrap();
                 continue;
             }
-            pc.set_remote_description(RTCSessionDescription::offer(body["sdp"].as_str().unwrap().to_string()).unwrap()).await.unwrap();let answer=pc.create_answer(None).await.unwrap();pc.set_local_description(answer).await.unwrap();let _=tokio::time::timeout(Duration::from_secs(3),gathered.notified()).await;let answer=pc.local_description().await.unwrap().sdp;
+            let offer = body["sdp"].as_str().unwrap();
+            let (tcp, udp) = candidate_counts(offer);
+            match transport {
+                Some("tcp") => assert!(tcp > 0 && udp == 0),
+                Some("udp") => assert!(udp > 0 && tcp == 0),
+                _ => {}
+            }
+            pc.set_remote_description(RTCSessionDescription::offer(offer.to_string()).unwrap()).await.unwrap();let answer=pc.create_answer(None).await.unwrap();pc.set_local_description(answer).await.unwrap();let _=tokio::time::timeout(Duration::from_secs(3),gathered.notified()).await;let answer=pc.local_description().await.unwrap().sdp;
+            if transport.is_some() {
+                let (tcp, udp) = candidate_counts(&answer);
+                assert!(tcp > 0 && udp > 0);
+            }
             let location = if dot { "Location: /v1/realtime/calls/rtc_1\r\n" } else { "" };
             socket.write_all(format!("HTTP/1.1 201 Created\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{}",answer.len(),answer).as_bytes()).await.unwrap();
             }
@@ -546,13 +609,28 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
         let opened = provider.request("voice.open",json!({"id":"local-call","profile":{"voice":"aube","thread":"thread-stable"},"instructions":"You are Jarvis"})).await.unwrap();
         assert_eq!(opened["requested_model"], if fallback { LIVE_1 } else { LIVE_11 });
         server.await.unwrap();
+        if let Some(transport) = transport {
+            let pair = remote.sctp().await.unwrap().transport().ice_transport()
+                .get_selected_candidate_pair().await.unwrap().unwrap();
+            assert_eq!(pair.remote().protocol.to_string(), transport);
+        }
         let channel=channel_rx.recv().await.unwrap();
         let actual = "gpt-live-1.1-codex-test";
         channel.send_text(&json!({"type":"session.started","session":{"model":actual}}).to_string()).await.unwrap();
         channel.send_text(&json!({"type":"session.input_transcript.added","item":{"text":"hello"}}).to_string()).await.unwrap();
         channel.send_text(&json!({"type":"turn.done","turn":{"role":"user","id":"u1","transcript":"Hello!"}}).to_string()).await.unwrap();
         channel.send_text(&json!({"type":"delegation.created","item":{"id":"d1","content":[{"text":"test task"}]}}).to_string()).await.unwrap();
-        loop{if let Some(DataChannelEvent::OnMessage(message))=channel.poll().await{let result:Value=serde_json::from_slice(&message.data).unwrap();if result["type"]=="delegation.context.append"{assert_eq!(result["content"][0]["text"],"done");break;}}}
+        loop {
+            if let Some(DataChannelEvent::OnMessage(message)) = channel.poll().await {
+                let result: Value = serde_json::from_slice(&message.data).unwrap();
+                if result["type"] == "delegation.context.append" {
+                    assert_eq!(result["delegation_item_id"], "d1");
+                    assert_eq!(result["channel"], "speakable");
+                    assert_eq!(result["content"], json!([{"type":"input_text","text":"done"}]));
+                    break;
+                }
+            }
+        }
         let mut confirmed = false;
         let mut heard=false;while let Some(event)=event_rx.recv().await{
             if event["kind"]=="model" { assert_eq!(event["value"], actual); confirmed = true; }

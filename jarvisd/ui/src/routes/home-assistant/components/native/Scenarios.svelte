@@ -1,7 +1,8 @@
 <script>
   import { onMount } from "svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, toast } from "#helpers/core.js";
-  import { QUESTION, trackDraft } from "#helpers/drafts.js";
+  import { askLeave, trackDraft } from "#helpers/drafts.js";
   import { svg } from "../model.js";
   import { ACTIONS, PROPS, ago, isPowered } from "./home.js";
 
@@ -11,6 +12,16 @@
   const TRIGGERS = { phrase: "Фраза", time: "Время", button: "Кнопка", device: "Датчик или устройство" };
   const ACTION_TYPES = { device: "Устройства", ha: "Устройства Home Assistant", say: "Сказать", music: "Включить музыку", music_control: "Управлять музыкой", command: "Команда дома", plugin: "Команда плагина", delay: "Пауза", volume: "Громкость", scenario: "Другой сценарий" };
   const OPS = { eq: "равно", ne: "не равно", gt: "больше", lt: "меньше", changed: "изменилось" };
+  // Подписи булевых состояний датчиков: дверь «открыто/закрыто», движение «движение/тихо».
+  const BOOL_LABELS = {
+    contact_open: ["открыто", "закрыто"],
+    motion: ["движение", "тихо"],
+    leak: ["протечка", "сухо"],
+    smoke: ["дым", "чисто"],
+    gas: ["газ", "чисто"],
+    vibration: ["вибрация", "тихо"],
+  };
+  const boolText = (property, value) => BOOL_LABELS[property]?.[value ? 0 : 1] ?? String(value);
   const MUSIC = ["пауза", "продолжи", "стоп", "следующее", "включи похожее"];
 
   let commandPlugins = $derived(data.command_plugins || []);
@@ -24,12 +35,13 @@
   onMount(() => trackDraft(changed, (url) => url.pathname === "/home-assistant"));
 
   function open(scenario) {
+    for (const t of scenario.triggers || []) if (t.type === "device" && t.for == null) t.for = 0;
     origin = JSON.stringify(scenario);
     draft = scenario;
   }
 
-  function cancel() {
-    if (!changed() || confirm(QUESTION)) draft = null;
+  async function cancel() {
+    if (!changed() || await askLeave()) draft = null;
   }
   let saving = $state(false);
   let trying = $state(false);
@@ -87,7 +99,22 @@
     if (type === "phrase") return { type, phrases: [""] };
     if (type === "time") return { type, at: "07:30", days: [] };
     if (type === "button") return { type, device: buttons[0]?.id || "", action: "" };
-    return { type: "device", device: devices[0]?.id || "", property: Object.keys(devices[0]?.state || {})[0] || "on", op: "eq", value: true };
+    const d = devices[0];
+    const property = d ? propsOf(d.id)[0] : "on";
+    const cur = d?.state?.[property];
+    const value = typeof cur === "boolean" || typeof cur === "number" ? cur : true;
+    return { type: "device", device: d?.id || "", property, op: "eq", value, for: 0 };
+  }
+
+  // Сменили устройство в триггере — свойство из старого списка сбрасываем на доступное.
+  function setTriggerDevice(t, id) {
+    t.device = id;
+    const props = propsOf(id);
+    if (!props.includes(t.property)) {
+      t.property = props[0];
+      const cur = devices.find((d) => d.id === id)?.state?.[t.property];
+      t.value = typeof cur === "boolean" || typeof cur === "number" ? cur : true;
+    }
   }
 
   function newAction(type) {
@@ -128,6 +155,7 @@
       const s = JSON.parse(JSON.stringify(draft));
       for (const t of s.triggers) if (t.type === "phrase") t.phrases = t.phrases.flatMap((p) => p.split("\n")).map((p) => p.trim()).filter(Boolean);
       for (const t of s.triggers) if (t.type === "device" && typeof t.value === "string" && t.value !== "" && !Number.isNaN(Number(t.value))) t.value = Number(t.value);
+      for (const t of s.triggers) if (t.type === "device") { const n = Number(t.for); t.for = Number.isFinite(n) && n > 0 ? n : 0; }
       await api("POST", "/api/home/scenarios", s);
       draft = null;
       await reload();
@@ -159,7 +187,7 @@
   }
 
   async function remove(s) {
-    if (!confirm(`Удалить сценарий «${s.name}»?`)) return;
+    if (!await ask(`Удалить сценарий «${s.name}»?`)) return;
     try {
       await api("DELETE", `/api/home/scenarios/${s.id}`);
       draft = null;
@@ -174,7 +202,8 @@
       if (t.type === "phrase") return t.phrases.map((p) => `«${p}»`).join(", ");
       if (t.type === "time") return `в ${t.at}${t.days?.length ? " · " + t.days.map((d) => DAYS[d - 1]).join(", ") : ""}`;
       if (t.type === "button") return `${devices.find((d) => d.id === t.device)?.name || "кнопка"}: ${(ACTIONS[t.action] || t.action).toLowerCase()}`;
-      return `${devices.find((d) => d.id === t.device)?.name || "устройство"}: ${(PROPS[t.property] || t.property).toLowerCase()} ${OPS[t.op] || ""} ${t.op === "changed" ? "" : String(t.value)}`;
+      const hold = t.for > 0 ? ` ${Math.round(t.for)} с подряд` : "";
+      return `${devices.find((d) => d.id === t.device)?.name || "устройство"}: ${(PROPS[t.property] || t.property).toLowerCase()} ${OPS[t.op] || ""} ${t.op === "changed" ? "" : boolText(t.property, t.value)}${hold}`;
     }).join(" или ") || "только вручную";
   }
 </script>
@@ -267,7 +296,7 @@
             </div>
           {:else}
             <div class="row">
-              <select bind:value={t.device}>
+              <select value={t.device} onchange={(e) => setTriggerDevice(t, e.currentTarget.value)}>
                 {#each devices as d (d.id)}<option value={d.id}>{d.name}</option>{/each}
               </select>
               <select bind:value={t.property}>
@@ -279,13 +308,23 @@
               {#if t.op !== "changed"}
                 {#if typeof devices.find((d) => d.id === t.device)?.state?.[t.property] === "boolean"}
                   <select value={String(t.value)} onchange={(e) => t.value = e.currentTarget.value === "true"}>
-                    <option value="true">да</option><option value="false">нет</option>
+                    {#if BOOL_LABELS[t.property]}
+                      <option value="true">{BOOL_LABELS[t.property][0]}</option><option value="false">{BOOL_LABELS[t.property][1]}</option>
+                    {:else}
+                      <option value="true">да</option><option value="false">нет</option>
+                    {/if}
                   </select>
                 {:else}
                   <input type="number" step="any" class="num" bind:value={t.value}>
                 {/if}
               {/if}
             </div>
+            {#if t.op !== "changed"}
+              <div class="row">
+                <input type="number" min="0" max="86400" class="num" bind:value={t.for}> секунд подряд
+                <small>Сработает, только если состояние держится всё это время (0 — сразу).</small>
+              </div>
+            {/if}
           {/if}
         </div>
       {/each}

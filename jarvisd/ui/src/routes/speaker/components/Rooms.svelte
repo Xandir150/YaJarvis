@@ -1,5 +1,6 @@
 <script>
   import SettingRange from "#components/SettingRange.svelte";
+  import SettingSelect from "#components/SettingSelect.svelte";
   import {onMount} from "svelte";
   import {api,toast} from "#helpers/core.js";
   let {settings,save,pending}=$props();
@@ -16,7 +17,7 @@
     }catch{/* Сдвиг звука покажем, когда колонка ответит. */}
   }
   onMount(()=>{void load();const id=setInterval(()=>{if(!document.hidden)void load()},5000);return ()=>{controller.abort();clearInterval(id)}});
-  async function action(mode){
+  async function action(mode, delayArg){
     if(busy)return;
     const signal=controller.signal;
     queryId++;busy=mode;
@@ -24,6 +25,9 @@
       if(mode==="measure"){
         manual=false;
         proposal=(await api("POST","/api/speaker/room",{},{signal})).eq;
+      }else if(mode==="sync_volume"){
+        const data=await api("POST",url,{mode:"sync_volume",sync_volume:Boolean(delayArg)},{signal});
+        group=data;
       }else{
         const data=await api("POST",url,{mode,side:group?.side||"both",delay},{signal});
         group=data;delay=data.delay||0;
@@ -33,6 +37,7 @@
   }
   function apply(eq){void save("room_eq",()=>({room_eq:eq}),"Акустика обновлена");proposal=null}
   let cuts=$derived(settings.room_eq||[0,0,0,0,0]);
+  let changed=$derived(!!proposal && proposal.some((value,i)=>value!==cuts[i]));
 </script>
 
 <section class="sec">
@@ -45,7 +50,7 @@
         <button id="room-measure" class="btn primary" disabled={!!busy} onclick={()=>action("measure")}>{busy==="measure"?"Измеряю…":"Измерить"}</button>
       </span>
       <small>
-        {#if proposal && !manual}{proposal.some(Boolean)?"Можно приглушить выделяющиеся частоты — проверьте поправку ниже.":"Заметных пиков нет, коррекция не нужна."}
+        {#if proposal && !manual}{!changed?(cuts.some(Boolean)?"Замер совпал с текущей поправкой, менять нечего.":"Заметных пиков нет, коррекция не нужна."):proposal.some(Boolean)?"Можно приглушить выделяющиеся частоты — проверьте поправку ниже.":"Заметных пиков нет, текущую поправку можно убрать."}
         {:else}{cuts.some(Boolean)?"Включена.":"Выключена."} Убирает гул и резкие частоты, эквалайзер сохранится. Перед замером остановите музыку — прозвучит короткий сигнал.{/if}
       </small>
     </div>
@@ -66,7 +71,7 @@
           }}/>
       </div>
     {/each}
-    {#if proposal}
+    {#if changed}
       <div class="f">
         <label for="room-apply">Новая поправка</label>
         <span class="ctl">
@@ -87,6 +92,14 @@
           format={(value) => value + " мс"} disabled={!!busy}
           onchange={(value) => { delay = value; return action("delay"); }} />
         <small>Если звук на колонках расходится, подвиньте ползунок до совпадения.</small>
+      </div>
+      <div class="f">
+        <label for="room-sync-volume">Синхронизация громкости</label>
+        <SettingSelect id="room-sync-volume" label="Синхронизация громкости"
+          value={Boolean(group.sync_volume)}
+          disabled={!!busy}
+          onchange={(next) => action("sync_volume", next)} />
+        <small>Менять громкость сразу на всех колонках группы — с кнопок, голосом и из панели.</small>
       </div>
     </div>
   </section>

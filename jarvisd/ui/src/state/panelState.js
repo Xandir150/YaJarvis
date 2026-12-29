@@ -34,13 +34,12 @@ export async function reload(signal) {
   speaker.set(state);
 }
 
+/** Ядро колонки обновилось, а вкладка открыта со старым. Перезагружает её App, когда нет несохранённых правок. */
+export let coreUpdated = false;
+
 export async function readJournal(signal) {
   const data = await api("GET", "/api/journal", undefined, { signal });
-  if (data.version && S.version && data.version !== S.version) {
-    location.reload();
-    return false;
-  }
-
+  coreUpdated = !!(data.version && S.version && data.version !== S.version);
   journal = data.items || [];
   journalHasMore = !!data.has_more;
   S.speaker.mic = data.mic;
@@ -59,7 +58,6 @@ export async function readJournal(signal) {
     S.active = data.active;
     speaker.set({ ...S });
   }
-  return true;
 }
 
 export function profileWakeWords(profile) {
@@ -160,10 +158,10 @@ export const voiceEnabled = (engine) => {
   return builtin.includes(id) || !!S.plugins?.enabled?.includes(id);
 };
 export const isClassicProfile = (p) => !!p && p.engine !== "eleven_realtime" && (p.mode === "classic" || p.engine === "elevenlabs" || p.engine === "classic");
-export const sttReady = (id) => ["openai", "elevenlabs"].includes(id) ? voiceEnabled(id) : (S.stt_plugins || []).some((x) => x.id === id);
-export const ttsReady = (id) => id === "none" ? true : ["openai", "elevenlabs"].includes(id) ? voiceEnabled(id) : (S.tts_plugins || []).some((x) => x.id === id);
+export const sttReady = (id) => ["openai", "elevenlabs", "gemini"].includes(id) ? voiceEnabled(id) : (S.stt_plugins || []).some((x) => x.id === id);
+export const ttsReady = (id) => id === "none" ? true : ["openai", "elevenlabs", "gemini"].includes(id) ? voiceEnabled(id) : (S.tts_plugins || []).some((x) => x.id === id);
 export const classicEnabled = () =>
-  voiceEnabled("openai") || voiceEnabled("elevenlabs") || (S.stt_plugins || []).length > 0;
+  voiceEnabled("openai") || voiceEnabled("elevenlabs") || voiceEnabled("gemini") || (S.stt_plugins || []).length > 0;
 export const engineName = (p) => {
   if (isClassicProfile(p)) {
     const stt = p.stt_engine || "elevenlabs";
@@ -184,7 +182,7 @@ export function readSidebar(state) {
   const profiles = state.profiles.map((p) => {
     const classic = isClassicProfile(p);
     const tts = p.tts_engine || (p.engine === "openai" ? "openai" : "elevenlabs");
-    const showVoice = classic ? tts === "openai" && ttsReady(tts) : voiceEnabled(p.engine);
+    const showVoice = classic ? ["openai", "gemini"].includes(tts) && ttsReady(tts) : voiceEnabled(p.engine);
     const sideVoice = showVoice && p.voice ? voiceName(p.voice) : "";
     const wakes = profileWakeWords(p).map((w) => wakeWordPhrase(w, state)).filter(Boolean);
     const parts = [];
@@ -196,5 +194,5 @@ export function readSidebar(state) {
       detail: parts.join(" · "), active: p.id === state.active,
     };
   });
-  return { profiles, version: state.version, training: Boolean(state.settings.wake_training), updateAvailable: Boolean(state.update_available) };
+  return { profiles, version: state.version, training: Boolean(state.settings.wake_training), updateAvailable: Boolean(state.update_available), menu: state.panel?.menu };
 }

@@ -1,4 +1,4 @@
-use super::{Host, Manifest};
+use super::{Host, Manifest, process::Group};
 use jarvis_plugin_sdk::process::rpc::{PROTOCOL, Peer};
 use serde_json::{Map, Value, json};
 use std::{
@@ -39,15 +39,16 @@ impl Official {
         tokio::fs::create_dir_all(&data)
             .await
             .map_err(|error| error.to_string())?;
-        let mut child = Command::new(exe)
-            .current_dir(data)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| format!("Не удалось запустить {}: {error}", manifest.name))?;
+        let (mut child, mut group) = Group::spawn(
+            Command::new(exe)
+                .current_dir(data)
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true),
+        )
+        .map_err(|error| format!("Не удалось запустить {}: {error}", manifest.name))?;
         let input = child.stdin.take().ok_or("Нет stdin плагина")?;
         let output = child.stdout.take().ok_or("Нет stdout плагина")?;
         let id = manifest.id.clone();
@@ -91,10 +92,14 @@ impl Official {
                 _ = child.wait() => {}
                 _ = link.closed() => { let _ = child.kill().await; }
             }
+            group.kill();
             link.close();
             done.send_replace(true);
             if let Some(host) = exit_host.upgrade() {
                 host.refresh_wake_training();
+                if exit_manifest.provides("vpn") {
+                    host.vpn_changed.notify_one();
+                }
                 if exit_manifest.provides("music") || exit_manifest.provides("youtube") {
                     (host.hooks.event)(&exit_manifest, "exit", Value::Null);
                 }

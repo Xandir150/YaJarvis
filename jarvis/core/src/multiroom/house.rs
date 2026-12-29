@@ -16,6 +16,8 @@ type ResultMsg<T> = Result<T, String>;
 struct Identity {
     id: String,
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,6 +43,12 @@ struct Home {
     /// Колонку явно отключили от дома — по входу в панель обратно не подключаем.
     #[serde(default)]
     left: bool,
+    /// Синхронизировать громкость между физическими колонками стереопары/дома.
+    #[serde(default)]
+    sync_volume: bool,
+    /// Пользовательский порядок колонок в меню вывода (физические и виртуальные).
+    #[serde(default)]
+    output_order: Vec<String>,
 }
 #[derive(Clone)]
 struct Peer {
@@ -89,6 +97,139 @@ fn save(app: &App, h: &Home) -> io::Result<()> {
         0o600,
     )
 }
+pub(crate) fn local_name() -> String {
+    home()
+        .map(|h| h.me.name)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Колонка".into())
+}
+
+static REMOTE_VOL: Mutex<Option<(i64, Instant)>> = Mutex::new(None);
+static PENDING_VOL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+static VOL_SYNC_BUSY: AtomicBool = AtomicBool::new(false);
+
+fn note_remote_volume(pct: i64) {
+    *REMOTE_VOL.lock().unwrap() = Some((pct.clamp(0, 100), Instant::now()));
+}
+
+fn is_recent_remote_volume(pct: i64) -> bool {
+    REMOTE_VOL
+        .lock()
+        .unwrap()
+        .is_some_and(|(r_pct, at)| at.elapsed() < Duration::from_millis(2500) && (r_pct - pct).abs() <= 10)
+}
+
+fn should_sync_volume_for_output(
+    is_follower: bool,
+    detached: bool,
+    output: Output,
+    sync_volume: bool,
+    peers: usize,
+) -> bool {
+    if !sync_volume || peers == 0 {
+        return false;
+    }
+    if is_follower {
+        !detached
+    } else {
+        matches!(output, Output::Shared(_))
+    }
+}
+
+fn is_volume_sync_active(g: &Group) -> bool {
+    let output = *g.output.lock().unwrap();
+    should_sync_volume_for_output(
+        g.cfg.host.is_some(),
+        g.is_detached(),
+        output,
+        g.sync_volume.load(Acquire),
+        g.peers.load(Acquire),
+    )
+}
+
+pub(crate) fn on_local_volume_changed(percent: i64) {
+    let Some(g) = current() else { return };
+    if !is_volume_sync_active(&g) {
+        return;
+    }
+    if crate::speakervol::is_alarm_vol_active() || crate::speakervol::is_ducked() {
+        return;
+    }
+    let pct = percent.clamp(0, 100);
+    if is_recent_remote_volume(pct) {
+        return;
+    }
+    PENDING_VOL.store(pct, Release);
+    if VOL_SYNC_BUSY.compare_exchange(false, true, AcqRel, Acquire).is_err() {
+        return;
+    }
+    let Some(app) = app() else {
+        VOL_SYNC_BUSY.store(false, Release);
+        return;
+    };
+    app.engine.rt.spawn(async move {
+        loop {
+            sleep(Duration::from_millis(120)).await;
+            let target = PENDING_VOL.swap(-1, AcqRel);
+            if target < 0 {
+                VOL_SYNC_BUSY.store(false, Release);
+                if PENDING_VOL.load(Acquire) < 0 {
+                    break;
+                }
+                if VOL_SYNC_BUSY.swap(true, AcqRel) {
+                    break;
+                }
+                continue;
+            }
+            let Some(g) = current().filter(|g| is_volume_sync_active(g)) else {
+                continue;
+            };
+            let live = peers();
+            let ids = g.active_partners();
+            for pid in ids {
+                if let Some(p) = live.iter().find(|x| x.who.id == pid && x.seen.elapsed() < Duration::from_secs(20)) {
+                    let _ = timeout(
+                        Duration::from_secs(3),
+                        request(p, Request::SetVolume { key: g.cfg.key, percent: target }, &[]),
+                    )
+                    .await;
+                }
+            }
+        }
+    });
+}
+
+pub(crate) async fn apply_sync_volume_setting(app: &App, enabled: bool) -> ResultMsg<()> {
+    let _guard = EDIT.lock().await;
+    {
+        let mut net = NET.lock().unwrap();
+        let Some(n) = net.as_mut() else {
+            return Err("Сеть недоступна".into());
+        };
+        let mut h = n.home.clone();
+        h.sync_volume = enabled;
+        if save(app, &h).is_err() {
+            return Err("Ошибка записи".into());
+        }
+        n.home = h;
+    }
+    let Some(g) = current() else {
+        return Ok(());
+    };
+    let _ = g.set_sync_volume(app, enabled);
+    let live = peers();
+    for pid in g.active_partners() {
+        if let Some(p) = live.iter().find(|x| x.who.id == pid && x.seen.elapsed() < Duration::from_secs(20)) {
+            let _ = timeout(
+                Duration::from_secs(3),
+                request(p, Request::SetSyncVolume { key: g.cfg.key, enabled }, &[]),
+            )
+            .await;
+        }
+    }
+    Ok(())
+}
+
 pub fn start(app: &App) {
     let path = app.data_dir.join(HOME_FILE);
     let h = match std::fs::read(path) {
@@ -103,12 +244,15 @@ pub fn start(app: &App) {
                 me: Identity {
                     id: hex::encode(id),
                     name: "Колонка".into(),
+                    model: None,
                 },
                 key: None,
                 hints: vec![],
                 note_voice: NoteVoice::Auto,
                 auto: false,
                 left: false,
+                sync_volume: false,
+                output_order: vec![],
             };
             if save(app, &h).is_err() {
                 return;
@@ -198,10 +342,33 @@ fn beacon_key(key: &[u8; 16]) -> aead::LessSafeKey {
         aead::UnboundKey::new(&aead::CHACHA20_POLY1305, derived.as_ref()).unwrap(),
     )
 }
+fn local_identity_with_model(me: &Identity) -> Identity {
+    let mut id = me.clone();
+    id.model = Some(crate::hardware::station_model().id.to_string());
+    id
+}
+
+fn sanitize_output_order(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let s = item.trim();
+        let valid_id = s == "station"
+            || (s.starts_with("house:") && s.len() > 6)
+            || (s.starts_with("node:") && s.len() > 5);
+        if valid_id && s.len() <= 80 && !out.iter().any(|x: &String| x == s) {
+            out.push(s.to_string());
+            if out.len() >= 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn beacon(h: &Home) -> io::Result<Vec<u8>> {
     let key = beacon_key(&h.key.ok_or_else(invalid)?);
     let nonce: [u8; 12] = random()?[..12].try_into().unwrap();
-    let mut body = serde_json::to_vec(&h.me)?;
+    let mut body = serde_json::to_vec(&local_identity_with_model(&h.me))?;
     key.seal_in_place_append_tag(
         aead::Nonce::assume_unique_for_key(nonce),
         aead::Aad::empty(),
@@ -302,7 +469,7 @@ impl Link {
             Cipher::new(sub.as_ref()[..16].try_into().unwrap(), &challenge)
         };
         let (mut tx, mut rx) = (derive(server), derive(!server));
-        tx.send(&mut s, serde_json::to_vec(&h.me)?).await?;
+        tx.send(&mut s, serde_json::to_vec(&local_identity_with_model(&h.me))?).await?;
         let peer: Identity = serde_json::from_slice(&rx.read(&mut s).await?)?;
         if !valid(&peer) || peer.id == h.me.id {
             return Err(invalid());
@@ -366,6 +533,9 @@ enum Request {
     Call,
     Listen([u8; 16]),
     Leave([u8; 16]),
+    SetVolume { key: [u8; 16], percent: i64 },
+    SetSyncVolume { key: [u8; 16], enabled: bool },
+    Media { key: [u8; 16], op: String },
 }
 async fn listen() -> io::Result<()> {
     let socket = TcpListener::bind((Ipv4Addr::UNSPECIFIED, HOME_PORT)).await?;
@@ -428,13 +598,17 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
         Request::ReleaseListener => {
             let _guard = EDIT.lock().await;
             if let Some(g) = current().filter(|g| g.cfg.host.is_none()
-                && g.cfg.partner.as_ref() == Some(&link.peer.id)) {
-                let output = *g.output.lock().unwrap();
-                // Do not unmute the other room when the receiver starts its own player.
-                if output == Output::Remote {
+                && g.active_partners().iter().any(|id| id == &link.peer.id)) {
+                let (partners, output, pause) = after_release(g.active_partners(), &link.peer.id, *g.output.lock().unwrap());
+                if pause {
+                    // Do not unmute the other room when the receiver starts its own player.
                     app.engine.music.pause_all(&app.plugins).await;
-                } else if output != Output::Local {
-                    g.set_output(&app, Output::Local)?;
+                }
+                let alone = partners.is_empty();
+                g.set_output(&app, output)?;
+                g.set_partners(&app, partners)?;
+                if alone {
+                    g.sticky.store(false, Release);
                 }
                 Ok("Готово".into())
             } else {
@@ -522,7 +696,8 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
             {
                 Err(BUSY.into())
             } else if current().is_some_and(|g| {
-                g.cfg.partner.as_ref() != Some(&link.peer.id)
+                !g.is_detached()
+                    && g.cfg.partner.as_ref() != Some(&link.peer.id)
                     && g.cfg.host != Some(ip)
                     && g.peers.load(Acquire) > 0
             }) {
@@ -538,6 +713,9 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
                         remote_only: false,
                         local_only: false,
                         partner: Some(link.peer.id.clone()),
+                        partners: Vec::new(),
+                        sticky: false,
+                        sync_volume: home().is_some_and(|h| h.sync_volume),
                     }),
                     true,
                 )?;
@@ -553,6 +731,95 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
                 install(&app, None, true)?;
             }
             Ok("Отключено".into())
+        }
+        Request::SetSyncVolume { key, enabled } => {
+            let _guard = EDIT.lock().await;
+            let Some(g) = current().filter(|g| g.cfg.key == key) else {
+                return link.answer(Err(LOST.into())).await;
+            };
+            let _ = g.set_sync_volume(&app, enabled);
+            let mut updated = None;
+            {
+                let mut net = NET.lock().unwrap();
+                if let Some(n) = net.as_mut() {
+                    let mut h = n.home.clone();
+                    h.sync_volume = enabled;
+                    n.home = h.clone();
+                    updated = Some(h);
+                }
+            }
+            if let Some(h) = updated {
+                let _ = save(&app, &h);
+            }
+            Ok("Готово".into())
+        }
+        Request::SetVolume { key, percent } => {
+            let Some(g) = current().filter(|g| g.cfg.key == key && is_volume_sync_active(g)) else {
+                return link.answer(Err(LOST.into())).await;
+            };
+            if app.timers.is_ringing() || crate::speakervol::is_alarm_vol_active() {
+                return link.answer(Ok("Занято".into())).await;
+            }
+            let pct = percent.clamp(0, 100);
+            note_remote_volume(pct);
+            let _ = tokio::task::spawn_blocking(move || crate::speakervol::set_volume_percent_from_sync(pct)).await;
+            if g.cfg.host.is_none() {
+                let from_id = link.peer.id.clone();
+                let others: Vec<Peer> = {
+                    let ids = g.active_partners();
+                    peers()
+                        .into_iter()
+                        .filter(|p| p.who.id != from_id && ids.iter().any(|id| id == &p.who.id) && p.seen.elapsed() < Duration::from_secs(20))
+                        .collect()
+                };
+                if !others.is_empty() {
+                    tokio::spawn(async move {
+                        for p in others {
+                            let _ = timeout(
+                                Duration::from_secs(3),
+                                request(&p, Request::SetVolume { key, percent: pct }, &[]),
+                            )
+                            .await;
+                        }
+                    });
+                }
+            }
+            Ok("Готово".into())
+        }
+        Request::Media { key, op } => {
+            let Some(g) = current().filter(|g| g.cfg.host.is_none() && g.cfg.key == key) else {
+                return link.answer(Err(LOST.into())).await;
+            };
+            let partners = g.active_partners();
+            if !partners.is_empty() && !partners.iter().any(|id| id == &link.peer.id) {
+                return link.answer(Err(LOST.into())).await;
+            }
+            if !matches!(op.as_str(), "toggle" | "pause" | "resume" | "next" | "prev") {
+                return link.answer(Err("Неизвестная команда".into())).await;
+            }
+            if app.timers.is_ringing() || call().is_some() {
+                return link.answer(Err(BUSY.into())).await;
+            }
+            ADDRESSED_PLAY
+                .scope((), async {
+                    match op.as_str() {
+                        "toggle" => app.engine.music.remote_toggle(&app.plugins).await.map(|_| "Готово".into()),
+                        "next" | "prev" => app
+                            .engine
+                            .music
+                            .transport(&app.plugins, &op, Value::Null)
+                            .await
+                            .map(|()| "Готово".into()),
+                        "pause" | "resume" => app
+                            .engine
+                            .music
+                            .call(&app.plugins, &op, Value::Null)
+                            .await
+                            .map(|_| "Готово".into()),
+                        _ => Err("Неизвестная команда".into()),
+                    }
+                })
+                .await
         }
     };
     link.answer(res).await
@@ -1197,10 +1464,14 @@ async fn route(app: &App, p: &Peer, op: &str) -> ResultMsg<String> {
         _ => Side::Both,
     };
     if let Some(g) = current().filter(|g| {
-        g.cfg.host.is_none() && g.cfg.partner.as_ref() == Some(&p.who.id)
+        g.cfg.host.is_none() && g.active_partners().iter().any(|id| id == &p.who.id)
+            && g.active_partners().len() == 1
             && g.peers.load(Acquire) > 0
     }) {
         let output = if op == "move" { Output::Remote } else { Output::Shared(side) };
+        if op != "move" {
+            g.sticky.store(true, Release);
+        }
         g.set_output(app, output).map_err(|_| LOST)?;
         return Ok(match op {
             "move" => "Звук перенесён",
@@ -1218,6 +1489,9 @@ async fn route(app: &App, p: &Peer, op: &str) -> ResultMsg<String> {
         remote_only: op == "move",
         local_only: false,
         partner: Some(p.who.id.clone()),
+        partners: Vec::new(),
+        sticky: op != "move",
+        sync_volume: home().is_some_and(|h| h.sync_volume),
     };
     request(p, Request::Ping, &[]).await?;
     install(app, Some(cfg), true).map_err(|_| LOST)?;
@@ -1225,6 +1499,13 @@ async fn route(app: &App, p: &Peer, op: &str) -> ResultMsg<String> {
     if result.is_ok() {
         for _ in 0..45 {
             if current().is_some_and(|g| g.peers.load(Acquire) > 0) {
+                if home().is_some_and(|h| h.sync_volume) {
+                    let _ = timeout(
+                        Duration::from_secs(3),
+                        request(p, Request::SetSyncVolume { key, enabled: true }, &[]),
+                    )
+                    .await;
+                }
                 return Ok(match op {
                     "move" => "Звук перенесён",
                     "both" => "Обе колонки подключены",
@@ -1237,7 +1518,7 @@ async fn route(app: &App, p: &Peer, op: &str) -> ResultMsg<String> {
         let _ = request(p, Request::Leave(key), &[]).await;
     }
     let _ = install(app, old.clone(), true);
-    if let Some(prev) = old.filter(|g| g.host.is_none() && g.partner.as_ref() == Some(&p.who.id)) {
+    if let Some(prev) = old.filter(|g| g.host.is_none() && g.all_partners().iter().any(|id| id == &p.who.id)) {
         let _ = request(p, Request::Listen(prev.key), &[]).await;
     }
     Err(result.err().unwrap_or_else(|| LOST.into()))
@@ -1297,19 +1578,56 @@ fn starts_local_session(op: &str, queued: bool) -> bool {
         "resume_saved" | "propose" | "queue_play" | "resume" | "start")
 }
 
+/// Колонка вышла из группы ради своей музыки. Её убираем из списка: слушать она уже перестала,
+/// и вернуть её может только новое приглашение, а не смена вывода на ведущей.
+fn after_release(partners: Vec<String>, id: &str, output: Output) -> (Vec<String>, Output, bool) {
+    let left: Vec<String> = partners.into_iter().filter(|x| x != id).collect();
+    if left.is_empty() {
+        (left, Output::Local, output == Output::Remote)
+    } else {
+        (left, output, false)
+    }
+}
+
+fn should_return_local(output: Output, sticky: bool) -> bool {
+    output == Output::Remote || (!sticky && output != Output::Local)
+}
+
 pub(crate) async fn local_start(op: &str, queued: bool) -> ResultMsg<()> {
     if !starts_local_session(op, queued) { return Ok(()); }
-    let Some(group) = current().filter(|g| g.cfg.partner.is_some()) else { return Ok(()) };
+    let Some(group) = current().filter(|g| !g.active_partners().is_empty()) else { return Ok(()) };
     if group.cfg.host.is_none() {
         let _guard = EDIT.lock().await;
-        if let Some(active) = current().filter(|g| g.cfg.host.is_none() && g.cfg.partner.is_some()) {
-            *active.output.lock().unwrap() = Output::Local;
+        if let Some(active) = current().filter(|g| g.cfg.host.is_none() && !g.active_partners().is_empty()) {
+            let mut out = active.output.lock().unwrap();
+            if should_return_local(*out, active.sticky.load(Acquire)) {
+                *out = Output::Local;
+                drop(out);
+                active.sticky.store(false, Release);
+            }
         }
-    } else if receiving() && let Ok(lead) = paired_lead(&group) {
-        // This speaker can play locally even if the previous source went offline.
-        let _ = timeout(Duration::from_secs(2), request(&lead, Request::ReleaseListener, &[])).await;
+    } else if follower_active() || receiving() {
+        let _ = detach_follower_to_local().await;
     }
     Ok(())
+}
+
+pub(crate) async fn detach_follower_to_local() -> bool {
+    let Some(group) = current().filter(|g| g.cfg.host.is_some() && !g.is_detached()) else {
+        return false;
+    };
+    detach_follower_local();
+    let lead = paired_lead(&group).ok().or_else(|| {
+        let host_ip = group.cfg.host?;
+        peers()
+            .into_iter()
+            .find(|p| p.ip == host_ip && p.seen.elapsed() < Duration::from_secs(20))
+    });
+    if let Some(lead) = lead {
+        // Best-effort release: even if the lead went offline, this speaker stays independent locally.
+        let _ = timeout(Duration::from_secs(2), request(&lead, Request::ReleaseListener, &[])).await;
+    }
+    true
 }
 
 pub(crate) async fn start_from_panel(app: &App) -> ResultMsg<()> {
@@ -1448,10 +1766,460 @@ async fn execute(app: App, p: Peer, op: &str, text: &str) -> ResultMsg<String> {
             });
             Ok("Звоню".into())
         }
+        "unpair" => {
+            let Some(g) = current() else {
+                return Ok("Стереопара сейчас не включена.".into());
+            };
+            let msg = if g.cfg.host.is_some() {
+                detach_follower_to_local().await;
+                "Стереопара отключена.".into()
+            } else {
+                disconnect(&app).await?
+            };
+            Ok(msg)
+        }
+        "both_only" => {
+            let snap = crate::web::apply_bridge_output_command(
+                &app.plugins,
+                &serde_json::json!({ "target": "all" }),
+            )
+            .await?;
+            let label = snap["active_label"].as_str().unwrap_or("Все колонки");
+            Ok(format!("Звук теперь играет на: {label}."))
+        }
         "left" | "right" | "move" => route(&app, &p, op).await,
         "both" | "play" | "play_there" => play_at(&app, &p, op != "play_there", text).await,
         _ => Err("Неизвестная команда".into()),
     }
+}
+
+pub(crate) async fn forward_media(op: &str) -> bool {
+    let Some(g) = current().filter(|g| g.cfg.host.is_some() && g.peers.load(Acquire) > 0) else {
+        return false;
+    };
+    let lead = paired_lead(&g).ok().or_else(|| {
+        let host_ip = g.cfg.host?;
+        peers()
+            .into_iter()
+            .find(|p| p.ip == host_ip && p.seen.elapsed() < Duration::from_secs(20))
+    });
+    if let Some(lead) = lead {
+        match timeout(
+            Duration::from_secs(3),
+            request(&lead, Request::Media { key: g.cfg.key, op: op.to_string() }, &[]),
+        )
+        .await
+        {
+            Ok(Ok(_)) => log::info!("Стереопара: команда {op} передана ведущей колонке «{}»", lead.who.name),
+            Ok(Err(e)) => log::info!("Стереопара: команда {op} не принята ведущей колонкой: {e}"),
+            Err(_) => log::info!("Стереопара: тайм-аут передачи команды {op} ведущей колонке"),
+        }
+    } else {
+        log::info!("Стереопара: ведущая колонка недоступна для команды {op}");
+    }
+    true
+}
+
+pub(crate) fn physical_snapshot() -> Value {
+    let local_name = home()
+        .map(|h| h.me.name)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Колонка".into());
+    let g = current();
+    let live_peers = peers();
+    let is_follower = g
+        .as_ref()
+        .is_some_and(|g| g.cfg.host.is_some() && !g.is_detached() && g.peers.load(Acquire) > 0);
+    let lead_name: Option<String> = if is_follower {
+        g.as_ref().and_then(|g| {
+            g.cfg
+                .partner
+                .as_deref()
+                .and_then(|pid| live_peers.iter().find(|p| p.who.id == pid))
+                .or_else(|| g.cfg.host.and_then(|ip| live_peers.iter().find(|p| p.ip == ip)))
+                .map(|p| p.who.name.clone())
+                .or_else(|| Some("Ведущая колонка".into()))
+        })
+    } else {
+        None
+    };
+    let (local_active, active_ids, stereo_side, stereo_partner_id): (bool, Vec<String>, &str, Option<String>) =
+        match g.as_ref() {
+            Some(g) if g.cfg.host.is_none() => {
+                let out = *g.output.lock().unwrap();
+                let active_peers = if out != Output::Local && g.peers.load(Acquire) > 0 {
+                    g.active_partners()
+                } else {
+                    Vec::new()
+                };
+                let (side, partner_id) = if out == Output::Remote || out == Output::Local || active_peers.is_empty() {
+                    ("off", None)
+                } else if active_peers.len() == 1 {
+                    let s = match out {
+                        Output::Shared(Side::Left) => "left",
+                        Output::Shared(Side::Right) => "right",
+                        _ => "both",
+                    };
+                    (s, Some(active_peers[0].clone()))
+                } else {
+                    ("both", None)
+                };
+                (out != Output::Remote, active_peers, side, partner_id)
+            }
+            _ => (true, Vec::new(), "off", None),
+        };
+    let mut has_online_peer = false;
+    let peer_rows: Vec<Value> = live_peers
+        .into_iter()
+        .map(|p| {
+            let online = p.seen.elapsed().as_secs() < 20;
+            if online {
+                has_online_peer = true;
+            }
+            let active = online && active_ids.iter().any(|id| id == &p.who.id);
+            json!({
+                "id": p.who.id,
+                "name": p.who.name,
+                "model": p.who.model,
+                "online": online,
+                "active": active,
+            })
+        })
+        .collect();
+    let (sync_volume, output_order) = home()
+        .map(|h| (h.sync_volume, h.output_order))
+        .unwrap_or_default();
+    let local_model = crate::hardware::station_model().id;
+    json!({
+        "local_name": local_name,
+        "model": local_model,
+        "local_active": local_active,
+        "is_follower": is_follower,
+        "lead_name": lead_name,
+        "stereo_side": stereo_side,
+        "stereo_partner_id": stereo_partner_id,
+        "sync_volume": sync_volume,
+        "output_order": output_order,
+        "can_stereo": !is_follower && has_online_peer,
+        "active_peers": active_ids,
+        "peers": peer_rows,
+    })
+}
+
+pub(crate) async fn set_output_order(raw: &[String]) -> ResultMsg<Value> {
+    let app = app().ok_or_else(|| LOST.to_string())?;
+    let order = sanitize_output_order(raw);
+    let _guard = EDIT.lock().await;
+    let mut h = home().ok_or_else(|| LOST.to_string())?;
+    h.output_order = order;
+    save(&app, &h).map_err(|_| LOST.to_string())?;
+    if let Some(n) = NET.lock().unwrap().as_mut() {
+        n.home.output_order = h.output_order;
+    }
+    Ok(physical_snapshot())
+}
+
+pub(crate) async fn disconnect_group(app: &App) -> ResultMsg<String> {
+    disconnect(app).await
+}
+
+pub(crate) async fn disconnect_current() -> ResultMsg<String> {
+    let app = app().ok_or_else(|| LOST.to_string())?;
+    disconnect(&app).await
+}
+
+pub(crate) async fn apply_sync_volume_current(enabled: bool) -> ResultMsg<()> {
+    let app = app().ok_or_else(|| LOST.to_string())?;
+    apply_sync_volume_setting(&app, enabled).await
+}
+
+pub(crate) async fn set_stereo_mode(partner_id: &str, mode: &str) -> ResultMsg<Value> {
+    let app = app().ok_or_else(|| LOST.to_string())?;
+    if mode == "off" {
+        if current().is_some_and(|g| g.cfg.host.is_some()) {
+            disconnect(&app).await?;
+            return Ok(physical_snapshot());
+        }
+        return set_physical_outputs(true, &[]).await;
+    }
+    let side = match mode {
+        "left" => Side::Left,
+        "right" => Side::Right,
+        "both" => Side::Both,
+        _ => return Err("Выберите режим стереопары.".into()),
+    };
+    let online_peers: Vec<Peer> = peers()
+        .into_iter()
+        .filter(|p| p.seen.elapsed() < Duration::from_secs(20))
+        .collect();
+    let pid = partner_id.trim();
+    let partner = if !pid.is_empty() {
+        online_peers
+            .into_iter()
+            .find(|p| p.who.id == pid)
+            .ok_or_else(|| "Эта колонка сейчас не в сети.".to_string())?
+    } else if online_peers.len() == 1 {
+        online_peers.into_iter().next().unwrap()
+    } else {
+        return Err("Выберите вторую колонку для стереопары.".into());
+    };
+
+    let _guard = EDIT.lock().await;
+    if call().is_some() || app.timers.is_ringing() {
+        return Err(BUSY.into());
+    }
+    if current().is_some_and(|g| g.cfg.host.is_some() && g.peers.load(Acquire) > 0) {
+        return Err("Сначала отключите ведомый режим.".into());
+    }
+    if let Some(g) = current().filter(|g| {
+        g.cfg.host.is_none()
+            && g.peers.load(Acquire) > 0
+            && g.active_partners().iter().any(|id| id == &partner.who.id)
+    }) {
+        let prev_ids = g.active_partners();
+        let known = peers();
+        for rid in prev_ids.into_iter().filter(|id| id != &partner.who.id) {
+            if let Some(p) = known.iter().find(|x| x.who.id == rid) {
+                let _ = request(p, Request::Leave(g.cfg.key), &[]).await;
+            }
+        }
+        g.set_partners(&app, vec![partner.who.id.clone()])
+            .map_err(|_| LOST.to_string())?;
+        g.set_output(&app, Output::Shared(side))
+            .map_err(|_| LOST.to_string())?;
+        return Ok(physical_snapshot());
+    }
+
+    request(&partner, Request::Ping, &[]).await?;
+    let key = random().map_err(|_| LOST.to_string())?;
+    let old = current().map(|g| g.config());
+    let sync_vol = home().is_some_and(|h| h.sync_volume);
+    let cfg = Config {
+        host: None,
+        key,
+        side,
+        delay: old.as_ref().map_or(0, |g| g.delay),
+        remote_only: false,
+        local_only: false,
+        partner: Some(partner.who.id.clone()),
+        partners: Vec::new(),
+        sticky: true,
+        sync_volume: sync_vol,
+    };
+    install(&app, Some(cfg), true).map_err(|_| LOST.to_string())?;
+    let result = request(&partner, Request::Listen(key), &[]).await;
+    if result.is_ok() {
+        let mut connected = false;
+        for _ in 0..45 {
+            if current().is_some_and(|g| g.peers.load(Acquire) >= 1) {
+                connected = true;
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        if connected {
+            if let Some(prev) = old.filter(|g| g.host.is_none()) {
+                let known = peers();
+                for rid in prev.all_partners().into_iter().filter(|id| id != &partner.who.id) {
+                    if let Some(p) = known.iter().find(|x| x.who.id == rid) {
+                        let _ = request(p, Request::Leave(prev.key), &[]).await;
+                    }
+                }
+            }
+            if sync_vol {
+                let _ = timeout(
+                    Duration::from_secs(3),
+                    request(&partner, Request::SetSyncVolume { key, enabled: true }, &[]),
+                )
+                .await;
+            }
+            return Ok(physical_snapshot());
+        }
+        let _ = request(&partner, Request::Leave(key), &[]).await;
+    }
+    let _ = install(&app, old, true);
+    Err(result.err().unwrap_or_else(|| LOST.into()))
+}
+
+pub(crate) async fn set_physical_outputs(play_local: bool, peer_ids: &[String]) -> ResultMsg<Value> {
+    let app = app().ok_or_else(|| LOST.to_string())?;
+    let _guard = EDIT.lock().await;
+    let mut next_ids: Vec<String> = Vec::new();
+    for raw in peer_ids {
+        let id = raw.trim();
+        if !id.is_empty() && !next_ids.iter().any(|x| x == id) {
+            next_ids.push(id.to_string());
+        }
+    }
+    if next_ids.len() > 8 {
+        return Err("Одновременно можно подключить до 8 колонок в доме.".into());
+    }
+    if call().is_some() || app.timers.is_ringing() {
+        return Err(BUSY.into());
+    }
+    if next_ids.is_empty() {
+        let old = current().filter(|g| g.cfg.host.is_none());
+        if let Some(g) = old {
+            let old_key = g.cfg.key;
+            let old_partners = g.active_partners();
+            if !old_partners.is_empty() {
+                install(&app, None, true).map_err(|_| LOST.to_string())?;
+                let live_peers = peers();
+                for pid in old_partners {
+                    if let Some(p) = live_peers.iter().find(|x| x.who.id == pid) {
+                        let _ = request(p, Request::Leave(old_key), &[]).await;
+                    }
+                }
+            } else {
+                g.set_output(&app, Output::Local).map_err(|_| LOST.to_string())?;
+                g.sticky.store(false, Release);
+            }
+        }
+        let snap = physical_snapshot();
+        return Ok(snap);
+    }
+
+    if current().is_some_and(|g| g.cfg.host.is_some() && g.peers.load(Acquire) > 0) {
+        return Err("Сначала выйдите из группы на ведущей колонке.".into());
+    }
+
+    let known = peers();
+    let mut target_peers = Vec::with_capacity(next_ids.len());
+    for id in &next_ids {
+        let Some(peer) = known.iter().find(|p| p.who.id == *id) else {
+            return Err(LOST.into());
+        };
+        if peer.seen.elapsed() >= Duration::from_secs(20) {
+            return Err(format!("Колонка «{}» сейчас не в сети.", peer.who.name));
+        }
+        target_peers.push(peer.clone());
+    }
+
+    if let Some(g) = current().filter(|g| g.cfg.host.is_none()) {
+        let prev_ids = g.active_partners();
+        let prev_out = *g.output.lock().unwrap();
+        let desired_output = if !play_local {
+            Output::Remote
+        } else if next_ids.len() == 1
+            && prev_ids == next_ids
+            && matches!(prev_out, Output::Shared(Side::Left | Side::Right))
+        {
+            prev_out
+        } else {
+            Output::Shared(Side::Both)
+        };
+        let to_add: Vec<Peer> = target_peers
+            .iter()
+            .filter(|p| !prev_ids.iter().any(|id| id == &p.who.id))
+            .cloned()
+            .collect();
+        let to_remove: Vec<String> = prev_ids
+            .iter()
+            .filter(|id| !next_ids.iter().any(|nid| nid == *id))
+            .cloned()
+            .collect();
+
+        if !to_add.is_empty() {
+            let mut invited = Vec::new();
+            for p in &to_add {
+                if let Err(err) = request(p, Request::Ping, &[]).await {
+                    for inv in &invited {
+                        let _ = request(inv, Request::Leave(g.cfg.key), &[]).await;
+                    }
+                    return Err(err);
+                }
+                if let Err(err) = request(p, Request::Listen(g.cfg.key), &[]).await {
+                    for inv in &invited {
+                        let _ = request(inv, Request::Leave(g.cfg.key), &[]).await;
+                    }
+                    return Err(err);
+                }
+                invited.push(p.clone());
+            }
+            let expected = next_ids.len();
+            let mut connected = false;
+            for _ in 0..45 {
+                if current().is_some_and(|cur| Arc::ptr_eq(&cur, &g) && cur.peers.load(Acquire) >= expected) {
+                    connected = true;
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+            if !connected {
+                for inv in &invited {
+                    let _ = request(inv, Request::Leave(g.cfg.key), &[]).await;
+                }
+                return Err(LOST.into());
+            }
+        }
+        for rid in &to_remove {
+            if let Some(p) = known.iter().find(|x| x.who.id == *rid) {
+                let _ = request(p, Request::Leave(g.cfg.key), &[]).await;
+            }
+        }
+        g.set_output(&app, desired_output).map_err(|_| LOST.to_string())?;
+        g.set_partners(&app, next_ids).map_err(|_| LOST.to_string())?;
+        let snap = physical_snapshot();
+        return Ok(snap);
+    }
+
+    // Fresh multi-partner lead group.
+    for p in &target_peers {
+        request(p, Request::Ping, &[]).await?;
+    }
+    let key = random().map_err(|_| LOST.to_string())?;
+    let old = current().map(|g| g.config());
+    let sync_vol = home().is_some_and(|h| h.sync_volume);
+    let cfg = Config {
+        host: None,
+        key,
+        side: Side::Both,
+        delay: old.as_ref().map_or(0, |g| g.delay),
+        remote_only: !play_local,
+        local_only: false,
+        partner: next_ids.first().cloned(),
+        partners: next_ids.iter().skip(1).cloned().collect(),
+        sticky: true,
+        sync_volume: sync_vol,
+    };
+    install(&app, Some(cfg), true).map_err(|_| LOST.to_string())?;
+    let mut invited: Vec<Peer> = Vec::new();
+    for p in &target_peers {
+        if let Err(err) = request(p, Request::Listen(key), &[]).await {
+            for inv in &invited {
+                let _ = request(inv, Request::Leave(key), &[]).await;
+            }
+            let _ = install(&app, old.clone(), true);
+            return Err(err);
+        }
+        invited.push(p.clone());
+    }
+    let mut ok = false;
+    for _ in 0..45 {
+        if current().is_some_and(|g| g.peers.load(Acquire) >= target_peers.len()) {
+            ok = true;
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    if !ok {
+        for inv in &invited {
+            let _ = request(inv, Request::Leave(key), &[]).await;
+        }
+        let _ = install(&app, old.clone(), true);
+        return Err(LOST.into());
+    }
+    if sync_vol {
+        for p in &target_peers {
+            let _ = timeout(
+                Duration::from_secs(3),
+                request(p, Request::SetSyncVolume { key, enabled: true }, &[]),
+            )
+            .await;
+        }
+    }
+    let snap = physical_snapshot();
+    Ok(snap)
 }
 
 fn snapshot() -> Value {
@@ -1462,7 +2230,7 @@ fn snapshot() -> Value {
         .map(|p| json!({"id":p.who.id,"name":p.who.name,"online":p.seen.elapsed().as_secs()<20}))
         .collect::<Vec<_>>();
     let call=call().map(|c|json!({"name":c.name,"phase":match c.phase.load(Acquire){RING=>"incoming",LIVE=>"live",END=>"ending",_=>"waiting"}}));
-    json!({"name":h.me.name,"note_voice":h.note_voice,"wake":app().as_ref().map(call_wake),"linked":h.key.is_some(),"auto":h.auto,"peers":list,"call":call,"audio":state(),"share":share,
+    json!({"name":h.me.name,"note_voice":h.note_voice,"sync_volume":h.sync_volume,"wake":app().as_ref().map(call_wake),"linked":h.key.is_some(),"auto":h.auto,"peers":list,"call":call,"audio":state(),"share":share,
         "moved":current().is_some_and(|g|*g.output.lock().unwrap()==Output::Remote)})
 }
 pub async fn status() -> Response {
@@ -1551,6 +2319,17 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
                 return bad("Нет входящего звонка");
             }
         }
+        "sync_volume" => {
+            let enabled = text == "on" || v["enabled"] == true;
+            if let Err(err) = apply_sync_volume_setting(&app, enabled).await {
+                return bad(&err);
+            }
+            result = if enabled {
+                "Синхронизация громкости включена".into()
+            } else {
+                "Синхронизация громкости выключена".into()
+            };
+        }
         "stop" => {
             match disconnect(&app).await {
                 Ok(answer)=>result=answer,
@@ -1581,12 +2360,18 @@ async fn disconnect(app:&App)->ResultMsg<String> {
                 }
                 old
             };
-            if let Some(g) = old
-                && let Some(p) = peers()
-                    .into_iter()
-                    .find(|p| Some(&p.who.id) == g.cfg.partner.as_ref())
-                && request(&p, Request::Leave(g.cfg.key), &[]).await.is_err()
-            {
+            let mut failed = false;
+            if let Some(g) = old {
+                let live_peers = peers();
+                for pid in g.active_partners() {
+                    if let Some(p) = live_peers.iter().find(|p| p.who.id == pid)
+                        && request(p, Request::Leave(g.cfg.key), &[]).await.is_err()
+                    {
+                        failed = true;
+                    }
+                }
+            }
+            if failed {
                 return Ok("Здесь отключено. Вторая колонка недоступна".into());
             }
     Ok("Совместное воспроизведение отключено.".into())
@@ -1684,27 +2469,38 @@ fn play_tail(cmd: &str) -> Option<&str> {
         .map(|tail| tail.strip_prefix("только ").unwrap_or(tail))
 }
 
+fn is_sound_word(text: &str) -> bool {
+    matches!(text.trim(), "звук" | "аудио" | "воспроизведение" | "поток")
+}
+
 fn music_query(text: &str) -> &str {
     match text.trim() {
-        "музыку" | "музыка" => "",
+        "музыку" | "музыка" | "звук" | "аудио" | "воспроизведение" | "поток" => "",
         "мою волну" | "моя волна" | "мою волну яндекс музыки" => "моя волна",
         other => other,
     }
 }
 
-fn everywhere_query(cmd: &str) -> Option<&str> {
+fn everywhere_query_kind(cmd: &str) -> Option<(&str, bool)> {
     let tail = play_tail(cmd)?;
     for place in ["на обеих колонках", "на обоих колонках", "на двух колонках",
         "на всех колонках", "на обеих", "на обоих", "во всем доме", "по всему дому", "везде"] {
-        if tail == place { return Some(""); }
+        if tail == place { return Some(("", false)); }
         if let Some(q) = tail.strip_prefix(place).and_then(|s| s.strip_prefix(' ')) {
-            return Some(music_query(q));
+            let q = q.trim();
+            return Some((music_query(q), is_sound_word(q)));
         }
         if let Some(q) = tail.strip_suffix(place).and_then(|s| s.strip_suffix(' ')) {
-            return Some(music_query(q.strip_suffix(" только").unwrap_or(q)));
+            let q = q.strip_suffix(" только").unwrap_or(q).trim();
+            return Some((music_query(q), is_sound_word(q)));
         }
     }
     None
+}
+
+#[cfg(test)]
+fn everywhere_query(cmd: &str) -> Option<&str> {
+    everywhere_query_kind(cmd).map(|(q, _)| q)
 }
 
 fn speaker_first(tail: &str) -> Option<&str> {
@@ -1854,7 +2650,7 @@ fn parse(cmd: &str, name: &str) -> Option<(&'static str, String)> {
         return Some(("schedule",body));
     }
     for prefix in ["создай стереопару с ","сделай стереопару с ","объедини в стереопару с ","подключи стереопару с ","включи стереопару с ",
-        "перенеси музыку ","перенеси трек ","перенеси песню ","переведи музыку ","перенеси воспроизведение ","переключи музыку "] {
+        "перенеси музыку ","перенеси трек ","перенеси песню ","перенеси звук ","переведи музыку ","переведи звук ","перенеси воспроизведение ","переключи музыку ","переключи звук ","передай звук "] {
         if let Some(tail)=cmd.strip_prefix(prefix) {
             let target=["на ","к ","у ","в "].iter().find_map(|s|tail.strip_prefix(s)).unwrap_or(tail);
             if target_speaker(target,name) {
@@ -1913,7 +2709,82 @@ fn parse(cmd: &str, name: &str) -> Option<(&'static str, String)> {
     }
     None
 }
+fn is_unpair_command(cmd: &str) -> bool {
+    let norm = cmd.trim().replace("стерео пару", "стереопару").replace("стерео пары", "стереопары");
+    let cmd = norm.as_str();
+    if matches!(
+        cmd,
+        "выключи стереопару"
+            | "отключи стереопару"
+            | "разъедини стереопару"
+            | "раздели стереопару"
+            | "расформируй стереопару"
+            | "убери стереопару"
+            | "удали стереопару"
+            | "отмени стереопару"
+            | "разорви стереопару"
+            | "разорви пару"
+            | "разъедини пару"
+            | "раздели пару"
+            | "отключи пару"
+            | "выключи пару"
+            | "разъедини колонки"
+            | "раздели колонки"
+            | "разъедини все колонки"
+            | "раздели все колонки"
+            | "отключи мультирум"
+            | "выключи мультирум"
+            | "отмени мультирум"
+            | "выйди из стереопары"
+            | "выйди из группы"
+            | "отключи совместное воспроизведение"
+            | "выключи совместное воспроизведение"
+            | "отключи общее воспроизведение"
+            | "выключи общее воспроизведение"
+            | "играй только здесь"
+            | "играй только на этой колонке"
+            | "оставь звук только здесь"
+            | "переведи звук только сюда"
+            | "верни звук на эту колонку"
+            | "верни звук сюда"
+            | "отключи остальные колонки"
+            | "выключи остальные колонки"
+    ) {
+        return true;
+    }
+    [
+        "отключи стереопару с ",
+        "отключи стереопару со ",
+        "выключи стереопару с ",
+        "выключи стереопару со ",
+        "разъедини стереопару с ",
+        "разъедини стереопару со ",
+        "раздели стереопару с ",
+        "раздели стереопару со ",
+        "разорви стереопару с ",
+        "разорви стереопару со ",
+        "убери стереопару с ",
+        "убери стереопару со ",
+        "отмени стереопару с ",
+        "отмени стереопару со ",
+    ]
+    .iter()
+    .any(|p| cmd.starts_with(p))
+}
+
+/// Куда играть музыке: «перенеси музыку на…», «включи … на колонке …».
+fn sound_target(cmd: &str) -> bool {
+    ["перенеси музыку ", "перенеси трек ", "перенеси песню "].iter().any(|s| cmd.starts_with(s))
+        || play_tail(cmd).and_then(speaker_first).is_some()
+        || music_target(cmd).is_some_and(|(_, target)| speaker_noun(target))
+}
+
 fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
+    intent_in(text, crate::bluetooth::is_source_mode())
+}
+
+/// `bluetooth` — Станция отдаёт звук Bluetooth-колонке (режим «Передача»).
+fn intent_in(text: &str, bluetooth: bool) -> Option<ResultMsg<(Peer, &'static str, String)>> {
     let clean=voice::clean(text);
     let cmd=clean.as_str();
     let Some(h) = home() else {
@@ -1936,7 +2807,19 @@ fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
     }
     if found.is_empty() && let Some(next)=voice::resume(cmd,&list) {return Some(Ok(next));}
     if found.is_empty() && let Some(next)=voice::resume(cmd,std::slice::from_ref(&me)) {return Some(Ok(next));}
-    let everywhere = everywhere_query(cmd);
+    // Станции без имени зовутся просто «Колонка», и «перенеси музыку на колонку» подходит им всем сразу.
+    // Рядом с Bluetooth-колонкой это не уточнить: кого имели в виду, решит модель.
+    if bluetooth && found.len() > 1
+        && found.iter().all(|(p, op, _)| matches!(*op, "move" | "play_there") && norm_text(&p.who.name) == "колонка")
+    {
+        return None;
+    }
+    if is_unpair_command(cmd) {
+        return Some(Ok((me, "unpair", String::new())));
+    }
+    let everywhere_kind = everywhere_query_kind(cmd);
+    let everywhere = everywhere_kind.map(|(q, _)| q);
+    let sound_only = everywhere_kind.is_some_and(|(_, only)| only);
     if everywhere.is_some()
         || matches!(
             cmd,
@@ -1946,6 +2829,8 @@ fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
                 | "играй везде"
                 | "перенеси музыку на другую колонку"
                 | "перенеси музыку на вторую колонку"
+                | "перенеси звук на другую колонку"
+                | "перенеси звук на вторую колонку"
                 | "включи стереопару"
                 | "создай стереопару"
                 | "сделай стереопару"
@@ -1959,6 +2844,8 @@ fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
                     "move"
                 } else if cmd.ends_with("стереопару") {
                     "left"
+                } else if sound_only {
+                    "both_only"
                 } else if cmd == "играй везде" {
                     "both"
                 } else {
@@ -1969,6 +2856,9 @@ fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
                     .unwrap_or_default()
                     .into(),
             ))
+        }
+        if sound_only && found.len() > 1 {
+            found.truncate(1);
         }
         if found.is_empty() {
             return Some(Err(LOST.into()));
@@ -2010,15 +2900,15 @@ fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
             || matches!(w.as_slice(), [.., unit, name] if recipient(name) &&
                 (unit.starts_with("минут") || unit.starts_with("секунд") || unit.starts_with("час")))
     });
+    // Незнакомая колонка для музыки может быть Bluetooth-колонкой: её подключает модель.
+    if found.is_empty() && bluetooth && sound_target(cmd) {
+        return None;
+    }
     if found.is_empty()
         && (unknown_note || unknown_timer
             || voice::explicit_schedule(cmd)
             || cmd.contains("стереопару с ")
-            || cmd.starts_with("перенеси трек ")
-            || cmd.starts_with("перенеси песню ")
-            || play_tail(cmd).and_then(speaker_first).is_some()
-            || music_target(cmd).is_some_and(|(_, target)| speaker_noun(target))
-            || cmd.starts_with("перенеси музыку ")
+            || sound_target(cmd)
             || ["позвони", "звони", "набери", "позвонить"]
                 .iter()
                 .any(|verb| cmd.starts_with(&format!("{verb} на колонку ")))
@@ -2218,13 +3108,84 @@ mod tests {
             me: Identity {
                 name: name.into(),
                 id: hex::encode([id; 16]),
+                model: None,
             },
             key: Some([key; 16]),
             hints: vec![],
             note_voice: NoteVoice::Auto,
             auto: false,
             left: false,
+            sync_volume: false,
+            output_order: vec![],
         }
+    }
+    #[test]
+    fn speaker_that_left_for_its_own_music_must_be_invited_again() {
+        let ids = |list: &[&str]| list.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let shared = Output::Shared(Side::Both);
+        // Последняя ушла: в списке её нет, иначе «обе колонки» включит только ведущую.
+        assert_eq!(after_release(ids(&["b"]), "b", shared), (vec![], Output::Local, false));
+        // Музыка звучала только там: ставим на паузу, а не переносим сюда.
+        assert_eq!(after_release(ids(&["b"]), "b", Output::Remote), (vec![], Output::Local, true));
+        // Остальные продолжают играть.
+        assert_eq!(after_release(ids(&["b", "c"]), "b", shared), (ids(&["c"]), shared, false));
+        assert_eq!(after_release(ids(&["b", "c"]), "c", Output::Remote), (ids(&["b"]), Output::Remote, false));
+    }
+    #[test]
+    fn remote_volume_echo_suppression_and_legacy_home_sync_flag() {
+        note_remote_volume(60);
+        assert!(is_recent_remote_volume(60));
+        assert!(is_recent_remote_volume(55));
+        assert!(is_recent_remote_volume(65));
+        assert!(!is_recent_remote_volume(80));
+        *REMOTE_VOL.lock().unwrap() = None;
+        assert!(!is_recent_remote_volume(60));
+        let old: Home = serde_json::from_str(r#"{"id":"00000000000000000000000000000000","name":"Кухня","key":null}"#).unwrap();
+        assert!(!old.sync_volume);
+        assert!(old.output_order.is_empty());
+        assert_eq!(old.me.model, None);
+    }
+    #[test]
+    fn output_order_and_identity_model_are_backwards_compatible() {
+        let raw_order = vec![
+            "house:abc".to_string(),
+            "station".to_string(),
+            "house:abc".to_string(),
+            "bad".to_string(),
+            "node:pc1".to_string(),
+            "house:".to_string(),
+        ];
+        assert_eq!(
+            sanitize_output_order(&raw_order),
+            vec!["house:abc", "station", "node:pc1"]
+        );
+        let id_with_model = Identity {
+            id: hex::encode([7; 16]),
+            name: "Зал".into(),
+            model: Some("mini3pro".into()),
+        };
+        let encoded = serde_json::to_vec(&id_with_model).unwrap();
+        let decoded: Identity = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.model.as_deref(), Some("mini3pro"));
+    }
+    #[test]
+    fn media_request_roundtrip_and_snapshot_stereo_defaults() {
+        let req = Request::Media { key: [7; 16], op: "toggle".into() };
+        let raw = serde_json::to_vec(&req).unwrap();
+        let decoded: Request = serde_json::from_slice(&raw).unwrap();
+        match decoded {
+            Request::Media { key, op } => {
+                assert_eq!(key, [7; 16]);
+                assert_eq!(op, "toggle");
+            }
+            _ => panic!("expected Media request"),
+        }
+        let snap = physical_snapshot();
+        assert_eq!(snap["stereo_side"], "off");
+        assert!(snap["stereo_partner_id"].is_null());
+        assert!(snap["lead_name"].is_null());
+        assert!(snap["sync_volume"].is_boolean());
+        assert!(snap["can_stereo"].is_boolean());
     }
     #[test]
     fn same_panel_password_gives_same_home_key() {
@@ -2260,6 +3221,27 @@ mod tests {
         for op in ["next", "prev", "seek", "pause", "status", "like", "enqueue"] {
             assert!(!starts_local_session(op, false), "{op}");
         }
+        assert!(should_return_local(Output::Remote, true));
+        assert!(should_return_local(Output::Remote, false));
+        assert!(!should_return_local(Output::Shared(Side::Left), true));
+        assert!(!should_return_local(Output::Shared(Side::Right), true));
+        assert!(!should_return_local(Output::Shared(Side::Both), true));
+        assert!(should_return_local(Output::Shared(Side::Both), false));
+        assert!(!should_return_local(Output::Local, true));
+        assert!(!should_return_local(Output::Local, false));
+    }
+
+    #[test]
+    fn volume_sync_only_runs_for_active_shared_output() {
+        assert!(!should_sync_volume_for_output(false, false, Output::Local, true, 1));
+        assert!(!should_sync_volume_for_output(false, false, Output::Remote, true, 1));
+        assert!(should_sync_volume_for_output(false, false, Output::Shared(Side::Left), true, 1));
+        assert!(should_sync_volume_for_output(false, false, Output::Shared(Side::Right), true, 1));
+        assert!(should_sync_volume_for_output(false, false, Output::Shared(Side::Both), true, 2));
+        assert!(!should_sync_volume_for_output(false, false, Output::Shared(Side::Left), false, 1));
+        assert!(!should_sync_volume_for_output(false, false, Output::Shared(Side::Left), true, 0));
+        assert!(should_sync_volume_for_output(true, false, Output::Shared(Side::Both), true, 1));
+        assert!(!should_sync_volume_for_output(true, true, Output::Shared(Side::Both), true, 1));
     }
 
     #[test]
@@ -2328,8 +3310,12 @@ mod tests {
         }
         assert_eq!(parse("передай миди привет", "Миди").unwrap().1, "привет");
     }
+    /// Дом у процесса один, а тесты идут параллельно.
+    static HOUSE: Mutex<()> = Mutex::new(());
+
     #[test]
     fn paired_commands_choose_one_station_or_fail_locally() {
+        let _house = HOUSE.lock().unwrap_or_else(|e| e.into_inner());
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -2382,6 +3368,9 @@ mod tests {
             ("Включи на колонке Лайт мою волну", "play_there", "моя волна"),
             ("Включи музыку во всём доме.", "play", ""),
             ("Включи музыку на всех колонках", "play", ""),
+            ("Включи звук на всех колонках", "both_only", ""),
+            ("Включи звук везде", "both_only", ""),
+            ("Перенеси звук на Лайт", "move", ""),
             ("Поставь джаз по всему дому", "play", "джаз"),
             ("Включи музыку на колонке Лайт", "play_there", ""),
             ("Играй везде", "both", ""),
@@ -2507,6 +3496,30 @@ mod tests {
             let (to, op, query) = intent(phrase).unwrap().unwrap();
             assert_eq!((to.who.name.as_str(), op, query.as_str()), ("Маша", "play_there", "моя волна"));
         }
+        assert!(intent("Включи стереопару").is_some());
+        for phrase in [
+            "Отключи стереопару",
+            "Выключи стереопару",
+            "Разъедини стереопару",
+            "Раздели стереопару",
+            "Отмени стереопару",
+            "Расформируй стереопару",
+            "Разорви пару",
+            "Разъедини колонки",
+            "Отключи мультирум",
+            "Выйди из группы",
+            "Играй только здесь",
+            "Отключи стереопару со Спальней",
+            "Разъедини стереопару с Машей",
+            "Выключи стерео пару",
+        ] {
+            let (_, op, arg) = intent(phrase).unwrap_or_else(|| panic!("{phrase}")).unwrap();
+            assert_eq!(op, "unpair", "{phrase}");
+            assert!(arg.is_empty(), "{phrase}");
+        }
+        for nope in ["выключи свет", "отмени таймер", "включи стереопару", "раздели на два"] {
+            assert!(!is_unpair_command(nope), "{nope}");
+        }
         assert!(intent("Включи музыку во всем доме").unwrap().is_err());
         let third = peer("Кухня", 3);
         NET.lock()
@@ -2522,6 +3535,60 @@ mod tests {
         );
         let (to, _, _) = intent("Передай на кухню: обед готов").unwrap().unwrap();
         assert_eq!(to.who.name, "Кухня");
+    }
+
+    #[test]
+    fn bluetooth_speaker_is_not_mistaken_for_a_station() {
+        let _house = HOUSE.lock().unwrap_or_else(|e| e.into_inner());
+        let who = |name: &str, id| Peer {
+            who: test_home(name, 1, id).me,
+            ip: Ipv4Addr::LOCALHOST,
+            seen: Instant::now(),
+            text_notes: true,
+        };
+        let check = |me: &str, other: &str, test: &dyn Fn()| {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    *NET.lock().unwrap() = None;
+                }
+            }
+            let peer = who(other, 2);
+            let _reset = Reset;
+            *NET.lock().unwrap() = Some(Network {
+                home: test_home(me, 1, 1),
+                app: Weak::new(),
+                peers: BTreeMap::from([(peer.who.id.clone(), peer)]),
+                last_sync: None,
+            });
+            test();
+        };
+        let error = |phrase| intent_in(phrase, false).unwrap_or_else(|| panic!("{phrase}")).err();
+        // Обе Станции без имени.
+        check("Колонка", "Колонка", &|| {
+            for phrase in ["Перенеси музыку на колонку", "Перенеси звук на колонку", "Включи музыку на колонке", "Переключи музыку на колонку"] {
+                assert_eq!(error(phrase).unwrap(), "Уточните имя колонки. Названия должны различаться.", "{phrase}");
+                assert!(intent_in(phrase, true).is_none(), "{phrase}");
+            }
+            // Разговор с другой Станцией Bluetooth не касается.
+            assert!(intent_in("Передай на колонку: обед готов", true).is_some());
+            assert!(intent_in("Включи музыку на всех колонках", true).is_some());
+            assert!(intent_in("Перенеси музыку на другую колонку", true).unwrap().is_ok());
+        });
+        check("Миди", "Кухня", &|| {
+            for phrase in ["Перенеси музыку на колонку Гинзу", "Перенеси музыку на Гинзу", "Включи на колонке Гинзу джаз", "Включи джаз на колонке Гинзу"] {
+                assert_eq!(error(phrase).unwrap(), "Не нашёл такую колонку в доме.", "{phrase}");
+                assert!(intent_in(phrase, true).is_none(), "{phrase}");
+            }
+            // Названная Станция по-прежнему получает команду, а незнакомый адресат — отказ.
+            for (phrase, op) in [("Перенеси музыку на кухню", "move"), ("Включи джаз на колонке Кухня", "play_there"), ("Позвони на кухню", "call")] {
+                let (to, got, _) = intent_in(phrase, true).unwrap_or_else(|| panic!("{phrase}")).unwrap();
+                assert_eq!((to.who.name.as_str(), got), ("Кухня", op), "{phrase}");
+            }
+            for phrase in ["Позвони на колонку Гинзу", "Передай на колонку Гинзу: обед готов", "Включи стереопару с Гинзу"] {
+                assert!(intent_in(phrase, true).unwrap_or_else(|| panic!("{phrase}")).is_err(), "{phrase}");
+            }
+        });
     }
 
     #[test]
