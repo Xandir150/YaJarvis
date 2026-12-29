@@ -26,7 +26,13 @@ fn expand(palette: &[Rgb], count: usize) -> ([Rgb; 3], usize) {
     (std::array::from_fn(|i| palette[i.min(used - 1)]), used)
 }
 
-fn look(settings: &LedSettings, ring: bool, colors: [Rgb; 3], count: usize) -> MusicLook {
+fn look(
+    settings: &LedSettings,
+    display: crate::music::PluginDisplayMode,
+    ring: bool,
+    colors: [Rgb; 3],
+    count: usize,
+) -> MusicLook {
     let colors = if count == 0 {
         let (r, g, b) = parse_hex(&settings.music_color);
         [[r, g, b]; 3]
@@ -39,7 +45,7 @@ fn look(settings: &LedSettings, ring: bool, colors: [Rgb; 3], count: usize) -> M
         brightness: settings.music_brightness.clamp(5, 100),
         ring_enabled: settings.music && ring,
         mode: settings.music_mode,
-        display: settings.music_display,
+        display,
         alice_preset: settings.alice_preset,
     }
 }
@@ -48,8 +54,12 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
     let mut tick = tokio::time::interval(Duration::from_millis(400));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let own_display = crate::hardware::station_model().id == "midi";
+    let orion = crate::hardware::station_model().id == "station3";
+    let has_midi_music = leds.music_available() || leds.display_available();
+    let has_clock = leds.clock_display_available();
     let mut last_cover = None;
     let mut last_title = String::new();
+    let mut was_playing = false;
     let mut palette = None::<Palette>;
     let mut pending = None::<tokio::task::JoinHandle<Option<Palette>>>;
     let mut retry_at = Instant::now();
@@ -57,12 +67,38 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
         tick.tick().await;
         let settings = store.led_for();
         let playing_now = music.playing();
+        if was_playing && !playing_now { leds.release_plugin_on_playback_stop(); }
+        was_playing = playing_now;
         // С анимациями Алисы кольцо под её музыку и блютуз рисует прошивка, наше — только для плагинов.
         // Экран Миди прошивка под музыку не занимает (часы Алисы выключены), там эквалайзер всегда наш.
         let hers = crate::alice::draws_ring() && !music.plugin_playing();
-        let ring_active = settings.music && !hers && playing_now;
-        let display_active = playing_now && (!hers || own_display) && settings.music_display != crate::settings::MusicDisplayStyle::Off;
-        let title = if display_active && settings.music_display == crate::settings::MusicDisplayStyle::Title {
+        let ring_active = settings.music && !hers && playing_now && leds.music_available();
+        let plugin_display = playing_now.then(|| music.playing_display()).flatten();
+        let custom_text = plugin_display
+            .as_ref()
+            .and_then(|d| d.text.as_deref())
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty());
+        if orion {
+            let eq = playing_now && settings.music_display.orion_eq() && !custom_text
+                && plugin_display.as_ref().and_then(|d| d.mode).is_none();
+            leds.set_orion_playing(eq.then_some(settings.music_display));
+        }
+        let effective_display = plugin_display
+            .as_ref()
+            .and_then(|d| d.mode)
+            .unwrap_or_else(|| settings.music_display.into());
+        let progress_mode = custom_text || effective_display.is_progress();
+        let midi_display_style = if custom_text && !effective_display.is_progress() {
+            crate::music::PluginDisplayMode::Elapsed
+        } else {
+            effective_display
+        };
+        let display_active = playing_now
+            && (!hers || own_display)
+            && ((leds.display_available() && (effective_display != crate::music::PluginDisplayMode::Off || custom_text))
+                || (has_clock && progress_mode));
+        let title = if display_active && !custom_text && effective_display == crate::music::PluginDisplayMode::Title {
             music.playing_title()
         } else {
             String::new()
@@ -70,6 +106,14 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
         if title != last_title {
             leds.set_track_title(&title);
             last_title = title;
+        }
+        if has_clock {
+            let progress = if display_active && progress_mode {
+                music.playing_progress()
+            } else {
+                None
+            };
+            leds.set_music_progress(progress);
         }
         let ring_count = settings.music_mode.cover_count().filter(|_| ring_active);
         // Плагинам (#146) палитра обложки нужна и без подсветки по обложке.
@@ -91,11 +135,13 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
             if feed {
                 crate::plugin_feed::publish_cover(&[]);
             }
-            if !ring_active && !display_active {
-                leds.set_music(None);
-                continue;
+            if has_midi_music {
+                if !ring_active && !(display_active && leds.display_available()) {
+                    leds.set_music(None);
+                } else {
+                    leds.set_music(Some(look(&settings, midi_display_style, !hers, [[0.; 3]; 3], 0)));
+                }
             }
-            leds.set_music(Some(look(&settings, !hers, [[0.; 3]; 3], 0)));
             continue;
         }
         let playing = music.playing_cover();
@@ -127,13 +173,15 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
             palette = None;
         }
         crate::plugin_feed::publish_cover(palette.as_deref().unwrap_or_default());
-        match ring_count {
-            Some(count) => {
-                let (colors, used) = expand(palette.as_deref().unwrap_or_default(), count);
-                leds.set_music(Some(look(&settings, !hers, colors, used)));
+        if has_midi_music {
+            match ring_count {
+                Some(count) => {
+                    let (colors, used) = expand(palette.as_deref().unwrap_or_default(), count);
+                    leds.set_music(Some(look(&settings, midi_display_style, !hers, colors, used)));
+                }
+                None if !ring_active && !(display_active && leds.display_available()) => leds.set_music(None),
+                None => leds.set_music(Some(look(&settings, midi_display_style, !hers, [[0.; 3]; 3], 0))),
             }
-            None if !ring_active && !display_active => leds.set_music(None),
-            None => leds.set_music(Some(look(&settings, !hers, [[0.; 3]; 3], 0))),
         }
     }
 }
@@ -343,16 +391,16 @@ mod tests {
             let mut s = LedSettings { music: true, music_color: "#ff8800".into(), music_mode: mode, ..Default::default() };
             let n = mode.cover_count().unwrap();
             let (colors, used) = expand(&[], n);
-            let fallback = look(&s, true, colors, used);
+            let fallback = look(&s, s.music_display.into(), true, colors, used);
             assert!(fallback.ring_enabled);
             assert_eq!(fallback.count, 0);
             assert_eq!(fallback.colors, [[1.0, 136.0/255.0, 0.0]; 3]);
             let (colors, used) = expand(&[[0., 1., 0.]], n);
-            let art = look(&s, true, colors, used);
+            let art = look(&s, s.music_display.into(), true, colors, used);
             assert_eq!(art.count, 1);
             assert_eq!(art.colors, [[0., 1., 0.]; 3]);
             s.music = false;
-            assert!(!look(&s, true, colors, 0).ring_enabled);
+            assert!(!look(&s, s.music_display.into(), true, colors, 0).ring_enabled);
         }
     }
 
@@ -404,7 +452,7 @@ mod tests {
             let n = mode.cover_count().unwrap();
             let (colors, used) = expand(&palette, n);
             let settings = LedSettings { music_mode: mode, ..Default::default() };
-            let frame = look(&settings, true, colors, used);
+            let frame = look(&settings, settings.music_display.into(), true, colors, used);
             assert_eq!(frame.mode, mode);
             for (i, pos) in [0.0, 0.5, 1.0].into_iter().enumerate() {
                 assert_eq!(frame.cover_color(pos), palette[i.min(n - 1)]);

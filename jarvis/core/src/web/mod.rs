@@ -15,6 +15,7 @@ mod chatgpt;
 mod config;
 mod console;
 pub(crate) mod diagnostics;
+pub(crate) mod firmware_info;
 mod device;
 mod wake_profiles;
 mod yandex_login;
@@ -22,12 +23,18 @@ mod training;
 mod coder;
 mod ha_bridge;
 pub(crate) mod voice_link;
+mod ha_categories;
 mod homeassistant;
 mod home;
 mod home_vendor;
 mod keys;
 mod memory;
 mod music;
+mod people;
+mod fonts;
+mod icon_packs;
+mod panel;
+mod theme_catalog;
 mod plugins;
 mod remote_access;
 mod standalone;
@@ -35,6 +42,7 @@ mod system_sounds;
 pub(crate) use standalone::set_no_alice;
 pub mod state;
 mod talk;
+pub(crate) mod tls;
 mod ui;
 mod update;
 mod vpn;
@@ -71,6 +79,7 @@ pub struct Web {
     pub updater: crate::updates::Updater,
     pub wifi_setup: Arc<crate::wifi_ap::WifiSetupManager>,
     pub mdns: Arc<crate::mdns::MdnsResponder>,
+    pub tls: Arc<tls::TlsState>,
     pub(crate) ha_announce_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) ha_announce_lock: Arc<tokio::sync::Mutex<()>>,
     wake_update:Arc<tokio::sync::Mutex<()>>,
@@ -95,6 +104,7 @@ impl Web {
         let telemetry = crate::telemetry::Telemetry::start(data_dir.clone());
         let updater = crate::updates::Updater::new(data_dir.clone(), store.clone(), plugins.clone());
         let mdns = crate::mdns::MdnsResponder::new(store.clone());
+        let tls = Arc::new(tls::TlsState::load_or_create(&data_dir, &mdns.active_domain()));
         let sale_prep_lock = Arc::new(tokio::sync::Mutex::new(()));
         let maintenance = sale_prep::MaintenanceCtx {
             store: store.clone(),
@@ -106,7 +116,7 @@ impl Web {
         let coder = coder::Sessions::load(&data_dir);
         Arc::new(Web {
             coder,
-            store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater, wifi_setup, mdns,
+            store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater, wifi_setup, mdns, tls,
             ha_announce_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ha_announce_lock: Arc::default(),
             wake_update: Arc::default(),
@@ -145,6 +155,21 @@ pub fn vol_pair() -> (i64, i64) {
 }
 
 /// Ответ JSON с кодом.
+/// Тело запроса через общее дерево JSON, см. `settings::read_tree`.
+pub(crate) struct Tree<T>(pub T);
+
+async fn body_tree(req: axum::extract::Request) -> Result<Value, Response> {
+    use axum::{extract::FromRequest, response::IntoResponse};
+    axum::Json::<Value>::from_request(req, &()).await.map(|v| v.0).map_err(IntoResponse::into_response)
+}
+
+impl<S: Send + Sync, T: serde::de::DeserializeOwned> axum::extract::FromRequest<S> for Tree<T> {
+    type Rejection = Response;
+    async fn from_request(req: axum::extract::Request, _: &S) -> Result<Self, Response> {
+        serde_json::from_value(body_tree(req).await?).map(Tree).map_err(|e| bad(e.to_string()))
+    }
+}
+
 pub fn reply(code: StatusCode, v: Value) -> Response {
     (code, Json(v)).into_response()
 }
@@ -160,6 +185,7 @@ pub fn ok() -> Response {
 pub fn router(app: App) -> Router {
     let training = Router::new()
         .merge(training::routes())
+        .route("/api/train/wake/refine", post(wake_profiles::refine))
         .route("/api/train/wake/capture", post(wake_profiles::capture))
         .route("/api/train/wake/train", post(wake_profiles::train).layer(DefaultBodyLimit::max(crate::training_io::BODY_BYTES)))
         .route("/api/train/wake/test/{id}", post(wake_profiles::test))
@@ -177,6 +203,9 @@ pub fn router(app: App) -> Router {
             .layer(DefaultBodyLimit::max(crate::sounds::system::MAX_BYTES)))
         .route("/api/sounds/{id}/play", post(system_sounds::play))
         .route("/api/security/access/{id}", put(remote_access::change))
+        .route("/api/security/https", put(tls::set_mode))
+        .route("/api/security/https/rotate", post(tls::rotate))
+        .route("/api/security/https/cert", get(tls::cert))
         .route("/api/security/prepare-for-sale", post(sale_prep::prepare_for_sale))
         .route("/api/security/rebind-alice", post(sale_prep::rebind_alice))
         .route("/api/update", get(update::get).put(update::put))
@@ -215,6 +244,7 @@ pub fn router(app: App) -> Router {
         .route("/api/tts/voices", get(keys::tts_voices))
         .route("/api/voices", post(keys::create_voice).delete(keys::delete_voice))
         .route("/api/profile", put(config::profile).delete(config::delete_profile))
+        .route("/api/profile/wake-word", put(config::bind_wake_word))
         .route("/api/active", post(config::active))
         .route("/api/profiles/order", post(config::order))
         .route("/api/prompt", put(config::prompt).delete(config::delete_prompt))
@@ -223,6 +253,7 @@ pub fn router(app: App) -> Router {
         .route("/api/home/zigbee/debug", get(home::debug))
         .route("/api/home/devices/{id}", put(home::update_device).delete(home::delete_device))
         .route("/api/home/devices/{id}/control", post(home::control))
+        .route("/api/home/devices/{id}/forget", post(home::forget_device))
         .route("/api/home/scenarios", post(home::save_scenario))
         .route("/api/home/scenarios/try", post(home::try_action))
         .route("/api/home/scenarios/{id}", delete(home::delete_scenario))
@@ -236,12 +267,14 @@ pub fn router(app: App) -> Router {
         .route("/api/home-assistant/sounds/play", post(homeassistant::play_sound))
         .route("/api/home-assistant/sounds/{id}", delete(homeassistant::delete_sound))
         .route("/api/home-assistant/panel", get(homeassistant::panel))
+        .route("/api/home-assistant/categories", post(ha_categories::update))
         .route("/api/home-assistant/control", post(homeassistant::control))
         .route("/api/home-assistant/phrases", get(homeassistant::phrases))
         .route("/api/home-assistant/vosk", get(homeassistant::vosk_status))
         .route("/api/home-assistant/vosk/discover", post(homeassistant::vosk_discover))
         .route("/api/home-assistant/phrase-engine", post(homeassistant::set_phrase_engine))
         .route("/api/home-assistant/device", post(homeassistant::device))
+        .route("/api/home-assistant/assist/visibility", post(homeassistant::assist_visibility))
         .route("/api/home-assistant/info", get(homeassistant::info))
         .route("/api/home-assistant/bridge-token", post(homeassistant::rotate_bridge_token).delete(homeassistant::clear_bridge_token))
         .route("/api/home-assistant/rooms/discover", post(homeassistant::rooms))
@@ -258,13 +291,18 @@ pub fn router(app: App) -> Router {
         .route("/api/plugins/install", post(plugins::install))
         .route("/api/plugins/update-all", post(plugins::update_all))
         .route("/api/plugins/upload", post(plugins::upload).layer(DefaultBodyLimit::max(crate::plugins::install::ZIP_MAX + 1)))
-        .route("/api/plugins/warned", post(plugins::warned))
+        .route("/api/plugins/{id}/access", get(plugins::access))
+        .route("/api/plugins/{id}/auto-update", post(plugins::auto_update))
         .route("/api/plugins/{id}/voice-prefixes", post(plugins::voice_prefixes))
         .route("/api/plugins/{id}/wake-access", post(plugins::wake_access))
+        .route("/api/plugins/{id}/page", post(plugins::page).layer(DefaultBodyLimit::max(crate::plugins::page::REQUEST_MAX)))
+        .route("/api/plugins/{id}/dialog-start-access", post(plugins::dialog_start_access))
+        .route("/api/plugins/{id}/dialog-prompt-access", post(plugins::dialog_prompt_access))
         .route("/api/plugins/{id}/enable", post(plugins::enable))
         .route("/api/plugins/{id}/actions/{action}", post(plugins::card_action).layer(DefaultBodyLimit::max(8192)))
         .route("/api/plugins/{id}/settings", post(plugins::settings))
         .route("/api/plugins/{id}/icon", get(plugins::icon))
+        .route("/api/plugins/{id}/release-notes", get(plugins::release_notes))
         .route("/api/plugins/{id}", delete(plugins::remove))
         .route("/api/onboarded", post(plugins::onboarded))
         .route("/api/talk", post(talk::talk))
@@ -284,6 +322,8 @@ pub fn router(app: App) -> Router {
         .route("/api/speaker/house",get(crate::multiroom::house::status).post(crate::multiroom::house::action))
         .route("/api/speaker/group", get(crate::multiroom::status).post(crate::multiroom::configure))
         .route("/api/music", get(music::get).post(music::post))
+        .route("/api/audio-bridge/outputs", get(audio_bridge_outputs))
+        .route("/api/audio-bridge/output", post(audio_bridge_set_output))
         .route("/api/music/search", get(music::music_search))
         .route("/api/music/suggest", get(music::music_suggest))
         .route("/api/youtube", put(music::set_cookies).delete(music::clear_cookies))
@@ -295,6 +335,7 @@ pub fn router(app: App) -> Router {
         .route("/api/music/playlist/{id}", get(music::playlist))
         .route("/api/youtube/playlist/{id}", get(music::youtube_playlist))
         .route("/api/youtube/like", post(music::youtube_like))
+        .route("/api/youtube/replacements", get(music::youtube_replacements).post(music::save_youtube_replacement))
         .route("/api/youtube/search", get(music::youtube_search))
         .route("/api/vless", put(vpn::put))
         .route("/api/vpn/subscriptions", post(vpn::add_subscription))
@@ -305,10 +346,43 @@ pub fn router(app: App) -> Router {
         .route("/api/vpn/subscriptions/{id}/ping", post(vpn::ping_subscription))
         .route("/api/test/net", post(vpn::test_net))
         .route("/api/memory", get(memory::get).put(memory::put))
+        .route("/api/memory/context-preview", get(memory::context_preview))
         .route("/api/memory/month", put(memory::month))
         .route("/api/memory/archive", get(memory::archive))
         .route("/api/memory/forget", post(memory::forget))
         .route("/api/memory/compact", post(memory::compact))
+        .route("/api/panel/themes", get(panel::themes_list).post(panel::theme_save))
+        .route("/api/panel/themes/catalog", get(theme_catalog::catalog_get))
+        .route("/api/panel/themes/install", post(theme_catalog::catalog_install))
+        .route("/api/panel/themes/active", put(panel::theme_activate))
+        .route("/api/panel/themes/import", post(panel::theme_import).layer(DefaultBodyLimit::max(panel::THEME_ZIP_MAX + 1)))
+        .route("/api/panel/themes/{id}/export", get(panel::theme_export))
+        .route(
+            "/api/panel/themes/{id}/wallpaper",
+            post(panel::theme_wallpaper_upload)
+                .delete(panel::theme_wallpaper_delete)
+                .layer(DefaultBodyLimit::max(panel::THEME_BG_MAX + 1)),
+        )
+        .route("/api/panel/themes/{id}", delete(panel::theme_delete))
+        .route("/api/panel/themes/{id}/delete", post(panel::theme_delete))
+        .route(
+            "/api/panel/icons",
+            get(icon_packs::packs_list).post(icon_packs::pack_import).layer(DefaultBodyLimit::max(icon_packs::PACK_MAX)),
+        )
+        .route("/api/panel/icons/active", put(icon_packs::pack_activate))
+        .route("/api/panel/icons/current", get(icon_packs::pack_current))
+        .route("/api/panel/icons/{id}", get(icon_packs::pack_get).delete(icon_packs::pack_delete))
+        .route("/api/panel/fonts", get(fonts::fonts_list).post(fonts::font_add).layer(DefaultBodyLimit::max(fonts::UPLOAD_MAX)))
+        .route("/api/panel/fonts/active", put(fonts::font_choose))
+        .route("/api/panel/fonts/{id}", delete(fonts::font_delete))
+        .route("/api/panel/menu", put(icon_packs::menu_put))
+        .route("/api/panel/home", get(panel::home_get).put(panel::home_put))
+        .route("/api/panel/widgets", get(panel::widgets_list))
+        .route("/api/panel/widgets/plugin/{plugin_id}/{widget_id}", get(panel::widget_render))
+        .route("/api/panel/widgets/plugin/{plugin_id}/{widget_id}/action", post(panel::widget_action))
+        .route("/api/panel/notes", get(panel::notes_list).post(panel::notes_create))
+        .route("/api/panel/notes/{id}", put(panel::notes_update).delete(panel::notes_delete))
+        .route("/api/panel/weather", get(panel::weather_get))
         .route("/api/chatgpt/newchat", post(memory::new_chat))
         .route("/api/timers", get(standalone::timers_list).post(standalone::timers_add))
         .route(
@@ -331,6 +405,7 @@ pub fn router(app: App) -> Router {
                 .layer(DefaultBodyLimit::max(crate::sounds::ALARM_SOUND_MAX)),
         )
         .route("/api/timers/{id}/sound/test", post(standalone::alarm_item_sound_test))
+        .route("/api/timers/stopwatch", post(standalone::stopwatch))
         .route("/api/timers/snooze", post(standalone::timers_snooze))
         .route("/api/timers/dismiss", post(standalone::timers_dismiss))
         .route("/api/bluetooth", get(standalone::bt_get).post(standalone::bt_post))
@@ -343,8 +418,15 @@ pub fn router(app: App) -> Router {
         .route("/api/wifi/{id}", delete(standalone::wifi_delete))
         .route("/api/bio", get(standalone::bio_list).post(standalone::bio_enroll))
         .route("/api/bio/check", post(standalone::bio_check))
+        .route("/api/bio/{id}/profile", post(standalone::bio_set_profile))
+        .route("/api/bio/{id}/name", post(standalone::bio_rename))
         .route("/api/bio/{id}", delete(standalone::bio_delete))
         .route("/api/bio/{id}/samples/{sample}", delete(standalone::bio_sample_delete))
+        .route("/api/people", get(people::list))
+        .route("/api/people/import-shared", post(people::import_shared))
+        .route("/api/people/{id}/memory", get(people::memory_get).put(people::memory_put))
+        .route("/api/people/{id}/memory/clear", post(people::memory_clear))
+        .route("/api/people/{id}/settings", post(people::settings))
         .route("/api/hw/room-eq", post(standalone::room_eq))
         .route("/api/hw/vqe", get(standalone::vqe_get))
         .route("/api/hw/loopback", post(standalone::hw_loopback))
@@ -382,6 +464,9 @@ pub fn router(app: App) -> Router {
         .route("/api/login", post(auth::login))
         .route("/api/logout", post(auth::logout))
         .route("/api/setup", post(auth::setup))
+        .route("/api/panel/theme.css", get(panel::theme_css))
+        .route("/api/panel/themes/{id}/bg", get(panel::theme_bg))
+        .route("/api/panel/fonts/{id}/{file}", get(fonts::font_file))
         .merge(ha_bridge)
         .merge(coder_bridge)
         .merge(api)
@@ -411,8 +496,19 @@ pub(crate) fn local_ip(ip: IpAddr) -> bool {
 
 /// Общие правила для всех запросов.
 async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
-    if app.store.with(|s| s.lan_only) && !local_ip(peer.ip()) {
+    let (lan_only, https_only) = app.store.with(|s| (s.lan_only, s.https_only));
+    if lan_only && !local_ip(peer.ip()) {
         return (StatusCode::FORBIDDEN, "Доступ только из домашней сети").into_response();
+    }
+    let https = tls::is_https(&req);
+    if https_only && !https && !(req.method() == Method::GET && req.uri().path() == "/healthz") {
+        if req.method() == Method::GET && !req.uri().path().starts_with("/api/") {
+            let pq = req.uri().path_and_query().map(|v| v.as_str()).unwrap_or("/");
+            if let Some(loc) = tls::safe_https_location(req.headers(), pq) {
+                return (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, loc)], Body::empty()).into_response();
+            }
+        }
+        return reply(StatusCode::UPGRADE_REQUIRED, json!({"error": "Включён режим только HTTPS. Откройте панель по https://"}));
     }
     let path = req.uri().path();
     let has_bearer = path.starts_with("/api/ha/") && auth::valid_bearer(&app, req.headers())
@@ -425,10 +521,14 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr
     let set = |h: &mut axum::http::HeaderMap, k: &'static str, v: &'static str| {
         h.insert(k, HeaderValue::from_static(v));
     };
-    set(h, "content-security-policy", "default-src 'self'; img-src 'self' data: https:; media-src 'self' blob:; style-src 'self'; script-src 'self'; frame-src https://www.youtube-nocookie.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    // Шрифты Google Fonts браузер берёт сам: колонка хранит только название.
+    set(h, "content-security-policy", "default-src 'self'; img-src 'self' data: https:; media-src 'self' blob:; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; frame-src https://www.youtube-nocookie.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     set(h, "x-frame-options", "DENY");
     set(h, "x-content-type-options", "nosniff");
     set(h, "referrer-policy", "no-referrer");
+    if https && https_only {
+        set(h, "strict-transport-security", "max-age=86400");
+    }
     if !h.contains_key(header::CACHE_CONTROL) {
         set(h, "cache-control", "no-store");
     }
@@ -512,6 +612,384 @@ async fn bind_listener_for(addr: &str, explicit: bool, reserved: bool) -> std::i
     }
 }
 
+fn sort_outputs_by_order(items: &mut [Value], order: &[String]) {
+    if order.is_empty() {
+        return;
+    }
+    let rank = |v: &Value| -> usize {
+        let id = v["id"].as_str().unwrap_or("");
+        order.iter().position(|x| x == id).unwrap_or(usize::MAX)
+    };
+    items.sort_by_key(rank);
+}
+
+fn merge_outputs_snapshot(house: &Value, virt: Option<&Value>) -> Value {
+    let local_name = house["local_name"].as_str().unwrap_or("Колонка").to_string();
+    let local_model = house["model"].as_str().unwrap_or("unknown");
+    let house_local_active = house["local_active"].as_bool().unwrap_or(true);
+    let output_order: Vec<String> = house["output_order"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let peers = house["peers"].as_array().cloned().unwrap_or_default();
+    let stereo_side = house["stereo_side"].as_str().unwrap_or("off");
+    let stereo_partner_id = house["stereo_partner_id"].as_str();
+    let is_follower = house["is_follower"].as_bool().unwrap_or(false);
+    let lead_name = house.get("lead_name").cloned().unwrap_or(Value::Null);
+    let sync_volume = house["sync_volume"].as_bool().unwrap_or(false);
+    let can_stereo = house["can_stereo"]
+        .as_bool()
+        .unwrap_or_else(|| !is_follower && peers.iter().any(|p| p["online"].as_bool().unwrap_or(false)));
+    let local_channel = match stereo_side {
+        "left" => json!("L"),
+        "right" => json!("R"),
+        _ => Value::Null,
+    };
+
+    let virt_outputs = virt
+        .and_then(|v| v["outputs"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let virt_nodes: Vec<&Value> = virt_outputs
+        .iter()
+        .filter(|o| o["kind"] == "node" || o["group"] == "virtual")
+        .collect();
+    let virt_active_nodes: Vec<String> = virt
+        .and_then(|v| v["active_node_ids"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let virt_local = virt
+        .and_then(|v| v["active_local"].as_bool())
+        .unwrap_or(true);
+    let sync_buffer_ms = virt
+        .and_then(|v| v["sync_buffer_ms"].as_u64())
+        .unwrap_or(260);
+
+    let local_active = if !virt_active_nodes.is_empty() {
+        virt_local && house_local_active
+    } else {
+        house_local_active
+    };
+
+    let mut physical = vec![json!({
+        "id": "station",
+        "kind": "station",
+        "group": "physical",
+        "label": local_name,
+        "sub": "эта колонка",
+        "model": local_model,
+        "online": true,
+        "active": local_active,
+        "channel": local_channel,
+    })];
+    let mut virtual_items = Vec::new();
+    let mut active_ids = Vec::new();
+    let mut active_names = Vec::new();
+    let mut all_online_ids = vec!["station".to_string()];
+    if local_active {
+        active_ids.push("station".to_string());
+        active_names.push(local_name.clone());
+    }
+    for p in &peers {
+        let id = p["id"].as_str().unwrap_or("");
+        if id.is_empty() {
+            continue;
+        }
+        let name = p["name"].as_str().unwrap_or("Колонка").to_string();
+        let online = p["online"].as_bool().unwrap_or(false);
+        let active = online && p["active"].as_bool().unwrap_or(false);
+        let wire_id = format!("house:{id}");
+        if online {
+            all_online_ids.push(wire_id.clone());
+        }
+        if active {
+            active_ids.push(wire_id.clone());
+            active_names.push(name.clone());
+        }
+        let partner_channel = match (stereo_side, stereo_partner_id == Some(id)) {
+            ("left", true) => json!("R"),
+            ("right", true) => json!("L"),
+            _ => Value::Null,
+        };
+        physical.push(json!({
+            "id": wire_id,
+            "kind": "house",
+            "house_id": id,
+            "group": "physical",
+            "label": name,
+            "sub": "колонка в доме",
+            "model": p.get("model").cloned().unwrap_or(Value::Null),
+            "online": online,
+            "active": active,
+            "channel": partner_channel,
+        }));
+    }
+    for n in &virt_nodes {
+        let nid = n["id"].as_str().unwrap_or("");
+        if nid.is_empty() {
+            continue;
+        }
+        let label = n["label"].as_str().unwrap_or("Виртуальная колонка").to_string();
+        let online = n["online"].as_bool().unwrap_or(false);
+        if !online {
+            continue;
+        }
+        let node_raw_id = n["node_id"].as_str().unwrap_or("");
+        let active = virt_active_nodes.iter().any(|x| x == node_raw_id);
+        all_online_ids.push(nid.to_string());
+        if active {
+            active_ids.push(nid.to_string());
+            active_names.push(label.clone());
+        }
+        virtual_items.push((*n).clone());
+        if let Some(last) = virtual_items.last_mut().and_then(Value::as_object_mut) {
+            last.insert("active".into(), json!(active));
+            last.insert("group".into(), json!("virtual"));
+        }
+    }
+
+    sort_outputs_by_order(&mut physical, &output_order);
+    sort_outputs_by_order(&mut virtual_items, &output_order);
+    let mut outputs = physical;
+    outputs.extend(virtual_items);
+
+    let online_count = all_online_ids.len();
+    let all_active = online_count >= 2 && active_ids.len() == online_count;
+    let mut active_label = if all_active {
+        format!("Все колонки ({})", active_ids.len())
+    } else if active_names.len() == 1 {
+        active_names[0].clone()
+    } else if active_names.len() == 2 {
+        format!("{} + {}", active_names[0], active_names[1])
+    } else if active_names.len() > 2 {
+        format!("{} + ещё {}", active_names[0], active_names.len() - 1)
+    } else {
+        local_name.clone()
+    };
+    if matches!(stereo_side, "left" | "right") {
+        active_label.push_str(" · L/R");
+    }
+    json!({
+        "available": true,
+        "has_virtual": outputs.iter().any(|o| o["group"] == "virtual"),
+        "has_extra": online_count >= 2,
+        "local_name": local_name,
+        "active_ids": active_ids,
+        "active_label": active_label,
+        "all_active": all_active,
+        "online_count": online_count,
+        "sync_buffer_ms": sync_buffer_ms,
+        "stereo_side": stereo_side,
+        "stereo_partner_id": stereo_partner_id,
+        "is_follower": is_follower,
+        "lead_name": lead_name,
+        "sync_volume": sync_volume,
+        "output_order": output_order,
+        "can_stereo": can_stereo,
+        "outputs": outputs,
+    })
+}
+
+fn plan_merged_selection(
+    house: &Value,
+    virt: Option<&Value>,
+    v: &Value,
+) -> Result<(bool, Vec<String>, Vec<String>), String> {
+    let peers = house["peers"].as_array().cloned().unwrap_or_default();
+    let online_house: Vec<String> = peers
+        .iter()
+        .filter(|p| p["online"].as_bool().unwrap_or(false))
+        .filter_map(|p| p["id"].as_str().map(str::to_string))
+        .collect();
+    let virt_outputs = virt
+        .and_then(|x| x["outputs"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let online_nodes: Vec<String> = virt_outputs
+        .iter()
+        .filter(|o| o["online"].as_bool().unwrap_or(false) && (o["kind"] == "node" || o["group"] == "virtual"))
+        .filter_map(|o| o["node_id"].as_str().map(str::to_string))
+        .collect();
+
+    let cur_house_local = house["local_active"].as_bool().unwrap_or(true);
+    let cur_house_ids: Vec<String> = house["active_peers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| online_house.iter().any(|x| x == id))
+        .map(str::to_string)
+        .collect();
+    let cur_node_ids: Vec<String> = virt
+        .and_then(|x| x["active_node_ids"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| online_nodes.iter().any(|x| x == id))
+        .map(str::to_string)
+        .collect();
+    let cur_local = if !cur_node_ids.is_empty() {
+        virt.and_then(|x| x["active_local"].as_bool()).unwrap_or(true) && cur_house_local
+    } else {
+        cur_house_local
+    };
+
+    if let Some(arr) = v["targets"].as_array() {
+        let mut local = false;
+        let mut house_ids = Vec::new();
+        let mut node_ids = Vec::new();
+        for item in arr {
+            let s = item.as_str().unwrap_or("");
+            if s == "all" {
+                local = true;
+                house_ids = online_house.clone();
+                node_ids = online_nodes.clone();
+                break;
+            } else if s == "station" {
+                local = true;
+            } else if let Some(hid) = s.strip_prefix("house:")
+                && online_house.iter().any(|x| x == hid)
+                && !house_ids.iter().any(|x| x == hid)
+            {
+                house_ids.push(hid.to_string());
+            } else if let Some(nid) = s.strip_prefix("node:")
+                && online_nodes.iter().any(|x| x == nid)
+                && !node_ids.iter().any(|x| x == nid)
+            {
+                node_ids.push(nid.to_string());
+            }
+        }
+        if !local && house_ids.is_empty() && node_ids.is_empty() {
+            return Err("Выберите хотя бы одну колонку.".into());
+        }
+        return Ok((local, house_ids, node_ids));
+    }
+
+    if let Some(toggle) = v["toggle"].as_str() {
+        let mut local = cur_local;
+        let mut house_ids = cur_house_ids;
+        let mut node_ids = cur_node_ids;
+        if toggle == "station" {
+            local = !local;
+        } else if let Some(hid) = toggle.strip_prefix("house:") {
+            if let Some(pos) = house_ids.iter().position(|x| x == hid) {
+                house_ids.remove(pos);
+            } else if online_house.iter().any(|x| x == hid) {
+                house_ids.push(hid.to_string());
+            } else {
+                return Err("Эта колонка сейчас не в сети.".into());
+            }
+        } else if let Some(nid) = toggle.strip_prefix("node:") {
+            if let Some(pos) = node_ids.iter().position(|x| x == nid) {
+                node_ids.remove(pos);
+            } else if online_nodes.iter().any(|x| x == nid) {
+                node_ids.push(nid.to_string());
+            } else {
+                return Err("Эта виртуальная колонка сейчас не подключена.".into());
+            }
+        } else {
+            return Err("Неизвестная колонка.".into());
+        }
+        if !local && house_ids.is_empty() && node_ids.is_empty() {
+            return Err("Должна остаться хотя бы одна колонка.".into());
+        }
+        return Ok((local, house_ids, node_ids));
+    }
+
+    let target = v["target"].as_str().unwrap_or("station");
+    if target == "all" {
+        Ok((true, online_house, online_nodes))
+    } else if target == "station" {
+        Ok((true, Vec::new(), Vec::new()))
+    } else if let Some(hid) = target.strip_prefix("house:") {
+        if online_house.iter().any(|x| x == hid) {
+            Ok((false, vec![hid.to_string()], Vec::new()))
+        } else {
+            Err("Эта колонка сейчас не в сети.".into())
+        }
+    } else if let Some(nid) = target.strip_prefix("node:") {
+        if online_nodes.iter().any(|x| x == nid) {
+            Ok((false, Vec::new(), vec![nid.to_string()]))
+        } else {
+            Err("Эта виртуальная колонка сейчас не подключена.".into())
+        }
+    } else {
+        Err("Неизвестная колонка.".into())
+    }
+}
+
+async fn audio_bridge_outputs(State(_app): State<App>) -> Response {
+    let house = crate::multiroom::house::physical_snapshot();
+    reply(StatusCode::OK, merge_outputs_snapshot(&house, None))
+}
+
+pub(crate) async fn apply_bridge_output_command(
+    _plugins: &crate::plugins::Host,
+    v: &Value,
+) -> Result<Value, String> {
+    let virt: Option<Value> = None;
+    if v.get("leave_follower").and_then(Value::as_bool) == Some(true) {
+        crate::multiroom::house::disconnect_current().await?;
+        let house_after = crate::multiroom::house::physical_snapshot();
+        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref()));
+    }
+    if let Some(arr) = v.get("order").and_then(Value::as_array) {
+        let ids: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let house_after = crate::multiroom::house::set_output_order(&ids).await?;
+        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref()));
+    }
+    if let Some(enabled) = v.get("sync_volume").and_then(Value::as_bool) {
+        crate::multiroom::house::apply_sync_volume_current(enabled).await?;
+        let house_after = crate::multiroom::house::physical_snapshot();
+        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref()));
+    }
+    if let Some(stereo) = v.get("stereo").and_then(Value::as_object) {
+        let partner_id = stereo.get("partner_id").and_then(Value::as_str).unwrap_or("");
+        let side = stereo.get("side").and_then(Value::as_str).unwrap_or("");
+        let house_after = crate::multiroom::house::set_stereo_mode(partner_id, side).await?;
+        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref()));
+    }
+    let house = crate::multiroom::house::physical_snapshot();
+    let (want_local, want_house_ids, _want_node_ids) = plan_merged_selection(&house, virt.as_ref(), v)?;
+
+    let cur_house_local = house["local_active"].as_bool().unwrap_or(true);
+    let cur_house_ids: Vec<String> = house["active_peers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let phys_changed = want_house_ids != cur_house_ids
+        || (!want_house_ids.is_empty() && want_local != cur_house_local)
+        || (want_house_ids.is_empty() && !cur_house_ids.is_empty());
+
+    let house_after = if phys_changed {
+        crate::multiroom::house::set_physical_outputs(want_local, &want_house_ids).await?
+    } else {
+        house
+    };
+
+    Ok(merge_outputs_snapshot(&house_after, None))
+}
+
+async fn audio_bridge_set_output(State(app): State<App>, Json(v): Json<Value>) -> Response {
+    match apply_bridge_output_command(&app.plugins, &v).await {
+        Ok(snap) => reply(StatusCode::OK, snap),
+        Err(err) => bad(err),
+    }
+}
+
 pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> {
     let (listener, port, fallback) = bind_listener(addr, explicit, app.data_dir.join("no-alice").exists()).await?;
     remote_access::restore(&app.data_dir).await;
@@ -531,11 +1009,11 @@ pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> 
     app.mdns.start(port);
     let domain = app.mdns.active_domain();
     if fallback {
-        log::warn!("веб-настройки: порт 8080 занят другим процессом, панель открыта на http://<ip колонки>:{port} и http://{domain}:{port}");
+        log::warn!("веб-настройки: порт 8080 занят другим процессом, панель открыта на http(s)://<ip колонки>:{port} и http(s)://{domain}:{port}");
     } else {
-        log::info!("веб-настройки: http://<ip колонки>:{port} и http://{domain}");
+        log::info!("веб-настройки: http(s)://<ip колонки>:{port} и http(s)://{domain}");
     }
-    axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>()).await
+    tls::serve_dual(listener, router(app.clone()), app.tls.clone()).await
 }
 
 pub fn empty(code: StatusCode) -> Response {
@@ -591,5 +1069,123 @@ mod tests {
         std::fs::write(cfg.join("quasar.cfg"), r#"{"firstrund":{"httpPort":9090}}"#).unwrap();
         assert!(!system_needs_8080("midi", false, &root));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn merge_outputs_snapshot_exposes_stereo_channels_and_follower_state() {
+        let house = json!({
+            "local_name": "Зал",
+            "local_active": true,
+            "is_follower": false,
+            "lead_name": null,
+            "stereo_side": "left",
+            "stereo_partner_id": "p1",
+            "sync_volume": true,
+            "can_stereo": true,
+            "active_peers": ["p1"],
+            "peers": [
+                { "id": "p1", "name": "Кухня", "online": true, "active": true },
+                { "id": "p2", "name": "Спальня", "online": true, "active": false }
+            ]
+        });
+        let merged = merge_outputs_snapshot(&house, None);
+        assert_eq!(merged["active_label"], "Зал + Кухня · L/R");
+        assert_eq!(merged["stereo_side"], "left");
+        assert_eq!(merged["stereo_partner_id"], "p1");
+        assert_eq!(merged["sync_volume"], true);
+        assert_eq!(merged["can_stereo"], true);
+        assert_eq!(merged["is_follower"], false);
+        let outputs = merged["outputs"].as_array().unwrap();
+        assert_eq!(outputs[0]["channel"], "L");
+        assert_eq!(outputs[1]["channel"], "R");
+        assert!(outputs[2]["channel"].is_null());
+
+        let follower = json!({
+            "local_name": "Кухня",
+            "local_active": true,
+            "is_follower": true,
+            "lead_name": "Зал",
+            "stereo_side": "off",
+            "stereo_partner_id": null,
+            "sync_volume": false,
+            "can_stereo": false,
+            "active_peers": [],
+            "peers": [
+                { "id": "lead", "name": "Зал", "online": true, "active": false }
+            ]
+        });
+        let merged_f = merge_outputs_snapshot(&follower, None);
+        assert_eq!(merged_f["is_follower"], true);
+        assert_eq!(merged_f["lead_name"], "Зал");
+        assert_eq!(merged_f["can_stereo"], false);
+    }
+
+    #[test]
+    fn merge_outputs_snapshot_hides_offline_virtual_nodes() {
+        let house = json!({
+            "local_name": "Зал",
+            "local_active": true,
+            "peers": []
+        });
+        let virt = json!({
+            "active_local": true,
+            "active_node_ids": ["off1"],
+            "outputs": [
+                { "id": "node:off1", "node_id": "off1", "kind": "node", "group": "virtual", "label": "ПК", "online": false },
+                { "id": "node:on1", "node_id": "on1", "kind": "node", "group": "virtual", "label": "ESP32", "online": true }
+            ]
+        });
+        let merged = merge_outputs_snapshot(&house, Some(&virt));
+        assert_eq!(merged["has_virtual"], true);
+        let outputs = merged["outputs"].as_array().unwrap();
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[1]["id"], "node:on1");
+
+        let all_offline = json!({
+            "active_local": true,
+            "active_node_ids": [],
+            "outputs": [
+                { "id": "node:off1", "node_id": "off1", "kind": "node", "group": "virtual", "label": "ПК", "online": false }
+            ]
+        });
+        let merged_none = merge_outputs_snapshot(&house, Some(&all_offline));
+        assert_eq!(merged_none["has_virtual"], false);
+        assert_eq!(merged_none["outputs"].as_array().unwrap().len(), 1);
+    }
+    #[test]
+    fn merge_outputs_snapshot_sorts_groups_and_preserves_models_and_icons() {
+        let house = json!({
+            "local_name": "Зал",
+            "model": "midi",
+            "local_active": true,
+            "output_order": ["house:p2", "station", "node:ph1"],
+            "active_peers": [],
+            "peers": [
+                { "id": "p1", "name": "Кухня", "model": "lite2", "online": true, "active": false },
+                { "id": "p2", "name": "Спальня", "model": "mini2", "online": true, "active": false }
+            ]
+        });
+        let virt = json!({
+            "active_local": true,
+            "active_node_ids": [],
+            "outputs": [
+                { "id": "node:pc1", "node_id": "pc1", "kind": "node", "group": "virtual", "label": "ПК", "icon": "pc", "online": true },
+                { "id": "node:ph1", "node_id": "ph1", "kind": "node", "group": "virtual", "label": "Телефон", "icon": "phone", "online": true }
+            ]
+        });
+        let merged = merge_outputs_snapshot(&house, Some(&virt));
+        let ids: Vec<&str> = merged["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["id"].as_str().unwrap())
+            .collect();
+        // Unlisted p1 goes to the end of physical; unlisted pc1 goes to the end of virtual.
+        assert_eq!(ids, vec!["house:p2", "station", "house:p1", "node:ph1", "node:pc1"]);
+        assert_eq!(merged["outputs"][0]["model"], "mini2");
+        assert_eq!(merged["outputs"][1]["model"], "midi");
+        assert_eq!(merged["outputs"][2]["model"], "lite2");
+        assert_eq!(merged["outputs"][3]["icon"], "phone");
+        assert_eq!(merged["outputs"][4]["icon"], "pc");
     }
 }

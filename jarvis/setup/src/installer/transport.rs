@@ -7,7 +7,6 @@ use std::{
 };
 
 const SHELL_SECONDS: u64 = 40;
-const PUSH_SECONDS: u64 = 120;
 
 pub enum Transport {
     Adb { bin: PathBuf, serial: String },
@@ -52,20 +51,36 @@ impl Transport {
     }
 
     pub async fn push(&self, local: &Path, remote: &str) -> Result<(), String> {
+        let limit = super::push_seconds(std::fs::metadata(local).map_or(0, |m| m.len()));
         match self {
             Self::Adb { bin, serial } => {
                 let local = local.to_str().ok_or("Недопустимый путь к файлу")?;
-                adb::run(bin, &["-s", serial, "push", local, remote], PUSH_SECONDS).await?;
+                adb::run(bin, &["-s", serial, "push", local, remote], limit).await?;
             }
             Self::Ssh { ip, key } => {
                 let file = std::fs::File::open(local).map_err(|error| format!("Не удалось открыть {}: {error}", local.display()))?;
                 let command = format!("umask 077; cat > {}", super::sh_quote(remote));
-                let output = ssh::run(*ip, key, &command, Some(file), PUSH_SECONDS).await?;
+                let output = ssh::run(*ip, key, &command, Some(file), limit).await?;
                 match output.status {
                     0 => {}
                     255 => return Err(ssh::connection_error(&output.stderr)),
                     code => return Err(format!("Не удалось передать файл на колонку (код {code}): {}", failure_tail(&output))),
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Забрать с колонки небольшой файл (настройки при переносе копии).
+    pub async fn pull(&self, remote: &str, local: &Path) -> Result<(), String> {
+        match self {
+            Self::Adb { bin, serial } => {
+                let local = local.to_str().ok_or("Недопустимый путь к файлу")?;
+                adb::run(bin, &["-s", serial, "pull", remote, local], 60).await?;
+            }
+            Self::Ssh { .. } => {
+                let text = self.shell(&format!("cat {}", super::sh_quote(remote))).await?;
+                std::fs::write(local, text).map_err(|error| error.to_string())?;
             }
         }
         Ok(())
@@ -100,6 +115,10 @@ impl Device {
 
     pub async fn push(&self, local: &Path, remote: &str) -> Result<(), String> {
         self.transport.push(local, remote).await
+    }
+
+    pub async fn pull(&self, remote: &str, local: &Path) -> Result<(), String> {
+        self.transport.pull(remote, local).await
     }
 
     /// Запускает скрипт, который уже лежит на колонке (в нём есть общее начало платформы).

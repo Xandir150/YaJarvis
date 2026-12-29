@@ -34,8 +34,18 @@ pub struct CaptureStats {
     pub render_rms: f32,
     pub erle_db: f32,
     pub delay_ms: i32,
+    /// Эхо надо остерегаться: колонка звучит, и прошивка сама его не убрала.
     pub echo_active: bool,
     pub converged: bool,
+    /// Прошивка убрала эхо сама, звук идёт мимо AEC3.
+    pub firmware_clean: bool,
+}
+
+/// Positive local acoustic evidence that a confirmed onset is the speaker's echo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EchoEvidence {
+    Waveform,
+    SpectralTrajectory,
 }
 
 // When bypassing a filter keep both paths sample-aligned. Even a one-sample
@@ -95,6 +105,76 @@ impl RoomNoise {
     }
 }
 
+/// Справляется ли прошивка с эхом сама. Её обработка видит звук динамика с карты и обычно
+/// убирает его целиком. AEC3 после неё искать нечего: он ждёт эхо в полную силу и вместо него
+/// стирает негромкий голос хозяина. Смотрим на остаток в микрофоне, пока колонка говорит.
+#[derive(Default)]
+struct FirmwareEcho {
+    render: VecDeque<f32>,
+    left: VecDeque<f32>,
+    room: VecDeque<f32>,
+    since: usize,
+    clean: bool,
+}
+
+impl FirmwareEcho {
+    /// Эхо приходит с задержкой до 0,2 с и ещё звучит в комнате.
+    const TAIL: usize = 35;
+    const KEEP: usize = 200;
+    const LEARN: usize = 50;
+    const CLEAN_RMS: f32 = 14.0;
+    const LEAK_RMS: f32 = 24.0;
+
+    fn percentile(levels: &VecDeque<f32>, share: usize) -> f32 {
+        let mut sorted: Vec<f32> = levels.iter().copied().collect();
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        let at = (sorted.len() * share / 100).min(sorted.len() - 1);
+        *sorted.select_nth_unstable_by(at, f32::total_cmp).1
+    }
+
+    fn keep(levels: &mut VecDeque<f32>, level: f32, limit: usize) {
+        if levels.len() >= limit {
+            levels.pop_front();
+        }
+        levels.push_back(level);
+    }
+
+    /// Кадр 10 мс: громкость ответа и микрофона.
+    fn observe(&mut self, render_rms: f32, mic_rms: f32) -> bool {
+        Self::keep(&mut self.render, render_rms, Self::TAIL);
+        if mic_rms < 0.5 {
+            return self.clean; // микрофон закрыт
+        }
+        let loud = self.render.iter().filter(|r| **r > 300.0).count();
+        if loud == 0 {
+            Self::keep(&mut self.room, mic_rms, Self::KEEP);
+        } else if loud >= Self::TAIL / 2 {
+            Self::keep(&mut self.left, mic_rms, Self::KEEP);
+            self.since += 1;
+            if self.left.len() >= Self::LEARN && self.since >= 10 {
+                self.since = 0;
+                // Короткая команда поверх ответа занимает меньше трети окна и оценку не портит.
+                let left = Self::percentile(&self.left, 70);
+                let room = Self::percentile(&self.room, 50);
+                self.clean = left < if self.clean {
+                    Self::LEAK_RMS.max(room * 2.5)
+                } else {
+                    Self::CLEAN_RMS.max(room * 1.6)
+                };
+            }
+        }
+        self.clean
+    }
+
+    fn distrust(&mut self) {
+        self.clean = false;
+        self.left.clear();
+        self.since = 0;
+    }
+}
+
 /// Потоковый процессор речи для Станции. При молчащем динамике AEC3 спит.
 pub struct VoiceProcessor {
     aec3: BlockProcessor,
@@ -113,6 +193,10 @@ pub struct VoiceProcessor {
     aec_running: bool,
     echo_tail_frames: u16,
     echo_frames: u32,
+    echo_probe: Option<crate::echo_coherence::RenderCoherence>,
+    firmware: FirmwareEcho,
+    /// Доля звука мимо AEC3: переключаемся плавно, за один кадр.
+    direct: f32,
 }
 
 impl Default for VoiceProcessor {
@@ -149,7 +233,24 @@ impl VoiceProcessor {
             aec_running: false,
             echo_tail_frames: 0,
             echo_frames: 0,
+            echo_probe: None,
+            firmware: FirmwareEcho::default(),
+            direct: 0.0,
         }
+    }
+
+    /// Справлялась ли прошивка с эхом сама в прошлом разговоре: не учимся заново с каждого ответа.
+    pub fn trust_firmware(&mut self, clean: bool) {
+        self.firmware.clean = clean;
+    }
+
+    pub fn firmware_clean(&self) -> bool {
+        self.firmware.clean
+    }
+
+    /// В микрофоне нашёлся голос самой колонки: снова чистим через AEC3.
+    pub fn distrust_firmware(&mut self) {
+        self.firmware.distrust();
     }
 
     /// Подаёт референс воспроизведённого звука динамика (моно 16 кГц).
@@ -173,6 +274,35 @@ impl VoiceProcessor {
     /// Сбрасывает очередь референса при новом потоке ответа, сохраняя сходимость AEC3.
     pub fn reset_playback(&mut self) {
         self.render_q.clear();
+        // Do not discard acoustic reference history on player generation
+        // changes: prior reply samples can still be in the room/ALSA/VQE
+        // delay line. The bounded probe advances every capture tick and old
+        // samples expire naturally; the next voice session owns a fresh VP.
+        // The AEC queue itself remains reset to prevent stale writes.
+    }
+
+    /// Only the foreground voice session awaiting local barge-in confirmation
+    /// needs residual-echo evidence. Other DSP consumers stay unchanged.
+    pub fn set_echo_probe(&mut self, enabled: bool) {
+        if enabled {
+            self.echo_probe.get_or_insert_with(Default::default);
+        } else {
+            self.echo_probe = None;
+        }
+    }
+
+    /// Called only on an otherwise-confirmed local interruption candidate.
+    /// No audio delay, no raw capture logging and no change to AEC/NS gains.
+    pub fn residual_echo_evidence(&mut self, delay_ms: i32, weak_cancellation: bool) -> Option<EchoEvidence> {
+        let dsp_delay_ms = (AEC_DELAY + OVERLAP_SIZE) as f32 * 1000.0 / SAMPLE_RATE_HZ as f32;
+        let probe = self.echo_probe.as_mut()?;
+        if probe.likely_echo(delay_ms, dsp_delay_ms) {
+            Some(EchoEvidence::Waveform)
+        } else if weak_cancellation && probe.likely_distorted_echo(delay_ms, dsp_delay_ms) {
+            Some(EchoEvidence::SpectralTrajectory)
+        } else {
+            None
+        }
     }
 
     /// Передаёт внешнюю оценку задержки тракта в AEC3 (в миллисекундах).
@@ -194,17 +324,7 @@ impl VoiceProcessor {
     }
 
     fn pop_render_frame(&mut self) -> Option<([f32; FRAME_SAMPLES], f32)> {
-        if self.render_q.len() < FRAME_SAMPLES {
-            return None;
-        }
-        let mut frame = [0.0f32; FRAME_SAMPLES];
-        let mut pow = 0.0f32;
-        for (dst, s) in frame.iter_mut().zip(self.render_q.drain(..FRAME_SAMPLES)) {
-            let v = f32::from(s);
-            pow += v * v;
-            *dst = v;
-        }
-        Some((frame, (pow / FRAME_SAMPLES as f32).sqrt()))
+        crate::render::take_render_frame(&mut self.render_q)
     }
 
     /// Обрабатывает очередной чанк с микрофона (любой длины), выдавая 0 или более 10 мс кадров в `out`.
@@ -232,17 +352,20 @@ impl VoiceProcessor {
                 self.hp_y = HPF_ALPHA * (self.hp_y + x - self.hp_last);
                 self.hp_last = x;
                 in_pow += self.hp_y * self.hp_y;
-                if self.hp_y.abs() >= 32700.0 {
+                if crate::render::capture_saturated(x, self.hp_y) {
                     saturated = true;
                 }
                 *dst = self.hp_y;
             }
             in_pow_sum += in_pow / FRAME_SAMPLES as f32;
+            let mic_rms = (in_pow / FRAME_SAMPLES as f32).sqrt();
 
             // One render frame per mic frame. Playing two frames to "catch up"
             // changes the measured delay and breaks cancellation on bursty writes.
             let render = self.pop_render_frame();
             let mut aec_out = delayed(&mut self.dry_history, &hpf);
+            let dry = aec_out;
+            let clean = self.firmware.observe(render.map_or(0.0, |(_, level)| level), mic_rms);
             if let Some((_, r_rms)) = render {
                 render_pow_sum += r_rms * r_rms;
                 render_count += 1;
@@ -273,6 +396,15 @@ impl VoiceProcessor {
                     }
                 }
             }
+            let target = if clean { 1.0 } else { 0.0 };
+            if self.direct > 0.0 || target > 0.0 {
+                let step = (target - self.direct) / FRAME_SAMPLES as f32;
+                for (x, direct) in aec_out.iter_mut().zip(dry) {
+                    self.direct += step;
+                    *x += self.direct * (direct - *x);
+                }
+                self.direct = target;
+            }
             self.aec_running = active;
             self.noise.process(&mut aec_out);
 
@@ -282,6 +414,21 @@ impl VoiceProcessor {
                 let s = f32::from(clamped);
                 out_pow += s * s;
                 out.push(clamped);
+            }
+            if let Some(probe) = self.echo_probe.as_mut() {
+                if active || playback_active {
+                    let mut capture = [0.; FRAME_SAMPLES];
+                    for (dst, sample) in capture.iter_mut().zip(&out[out.len() - FRAME_SAMPLES..]) {
+                        *dst = f32::from(*sample);
+                    }
+                    // Use the exact render tick consumed by AEC, not asynchronous
+                    // player writes. A missing reference tick advances the clock
+                    // with zeros so prior room echo stays searchable.
+                    let reference = render.map_or([0.; FRAME_SAMPLES], |(f, _)| f);
+                    probe.push(&reference, &capture);
+                } else {
+                    probe.clear();
+                }
             }
             out_pow_sum += out_pow / FRAME_SAMPLES as f32;
             frames_processed += 1;
@@ -307,8 +454,9 @@ impl VoiceProcessor {
             },
             erle_db,
             delay_ms: metrics.delay_ms,
-            echo_active: self.echo_tail_frames > 0,
+            echo_active: self.echo_tail_frames > 0 && !self.firmware.clean,
             converged: self.echo_frames >= 15 || erle_db >= 6.0,
+            firmware_clean: self.firmware.clean,
         }
     }
 
@@ -339,6 +487,45 @@ impl VoiceProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_probe_keeps_delayed_actual_render_but_not_stale_veto_after_generation() {
+        let mut vp = VoiceProcessor::new();
+        vp.set_echo_probe(true);
+        let n = 8000;
+        let mut render = vec![0.; n];
+        let mut seed = 17u32;
+        for r in &mut render {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *r = (seed >> 16) as i16 as f32 / 4.;
+        }
+        // 178ms modeled by actual 164ms AEC + 14ms DSP.
+        let lag = 178 * 16;
+        let mut capture = vec![0.; n];
+        for i in lag..n {
+            capture[i] = render[i - lag] * 0.22;
+        }
+        for (r, c) in render.chunks(160).zip(capture.chunks(160)) {
+            vp.echo_probe.as_mut().unwrap().push(r, c);
+        }
+        assert_eq!(vp.residual_echo_evidence(164, true), Some(EchoEvidence::Waveform));
+        vp.reset_playback(); // new generation, old physical echo still audible
+        assert_eq!(vp.residual_echo_evidence(164, true), Some(EchoEvidence::Waveform));
+        let zero = [0.; 160];
+        // Next near-end speaker changes the evidence immediately; preserving
+        // the bounded render history cannot inherit the prior veto.
+        for i in 0..11 {
+            let speech = (i * 160..(i + 1) * 160)
+                .map(|k| synth_voice(k, 137., 7.1, 450., 5))
+                .collect::<Vec<_>>();
+            vp.echo_probe.as_mut().unwrap().push(&zero, &speech);
+        }
+        assert_eq!(vp.residual_echo_evidence(164, true), None);
+        // A truly disabled probe/session releases both reference and PCM.
+        vp.set_echo_probe(false);
+        vp.set_echo_probe(true);
+        assert_eq!(vp.residual_echo_evidence(164, true), None);
+    }
 
     fn synth_voice(i: usize, base_hz: f32, env_hz: f32, amp: f32, seed: u32) -> f32 {
         let t = i as f32 / SAMPLE_RATE_HZ as f32;
@@ -451,6 +638,93 @@ mod tests {
             dt_out_rms > echo_only_out * 6.0,
             "near speech did not stand out above residual echo: dt={dt_out_rms:.1}, echo={echo_only_out:.1}"
         );
+    }
+
+    /// Ответ колонки, остаток эха с такой громкостью и негромкий голос хозяина в этих местах.
+    fn station(total: usize, echo: impl Fn(usize) -> f32, voice: std::ops::Range<usize>) -> (Vec<i16>, Vec<i16>, Vec<i16>) {
+        let mut rng = 0x1234_5678u32;
+        let mut noise = || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            f32::from((rng >> 16) as i16) / 32768.0
+        };
+        let render: Vec<i16> = (0..total).map(|i| synth_voice(i, 195.0, 4.1, 6800.0, (i as u32).wrapping_mul(2654435761)) as i16).collect();
+        let near: Vec<i16> = (0..total)
+            .map(|i| if voice.contains(&i) { synth_voice(i - voice.start, 128.0, 3.3, 260.0, 7) as i16 } else { 0 })
+            .collect();
+        let mic = (0..total)
+            .map(|i| {
+                let heard = if i >= 2_400 { f32::from(render[i - 2_400]) * echo(i) } else { 0.0 };
+                (heard + f32::from(near[i]) + noise() * 3.0) as i16
+            })
+            .collect();
+        (render, mic, near)
+    }
+
+    fn run(vp: &mut VoiceProcessor, render: &[i16], mic: &[i16]) -> (Vec<i16>, Vec<bool>) {
+        let (mut out, mut clean, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
+        for (r, m) in render.chunks_exact(160).zip(mic.chunks_exact(160)) {
+            vp.feed_render(r);
+            let stats = vp.process_capture(m, &mut scratch, true);
+            assert_eq!(stats.firmware_clean, vp.firmware_clean());
+            assert!(!(stats.firmware_clean && stats.echo_active));
+            clean.push(stats.firmware_clean);
+            out.extend_from_slice(&scratch);
+        }
+        (out, clean)
+    }
+
+    /// Прошивка убрала эхо сама: негромкое «стоп» поверх ответа доходит целиком.
+    #[test]
+    fn quiet_voice_over_the_reply_survives_when_firmware_removed_the_echo() {
+        let voice = 40_000..48_000;
+        let (render, mic, near) = station(400 * 160, |_| 0.0008, voice.clone());
+        let mut vp = VoiceProcessor::new();
+        let (out, clean) = run(&mut vp, &render, &mic);
+        let learned = clean.iter().position(|&c| c).expect("прошивка справляется сама");
+        assert!(learned <= 100, "долго решали: {learned} кадров");
+        assert!(clean[learned..].iter().all(|&c| c), "голос хозяина приняли за эхо");
+        let (said, heard) = (rms(&near[voice.clone()]), rms(&out[voice]));
+        assert!(heard > said * 0.8, "голос стёрт: {said:.0} -> {heard:.0}");
+
+        // Следующий разговор: учиться заново не нужно, слышно с первого слова.
+        let (render, mic, near) = station(100 * 160, |_| 0.0008, 1_600..9_600);
+        let mut vp = VoiceProcessor::new();
+        vp.trust_firmware(true);
+        let (out, _) = run(&mut vp, &render, &mic);
+        assert!(rms(&out[1_600..9_600]) > rms(&near[1_600..9_600]) * 0.8);
+    }
+
+    /// Эхо просочилось (обработка перезапустилась, звук стал громче): снова чистим сами.
+    #[test]
+    fn echo_that_firmware_missed_goes_back_to_aec3() {
+        let leak = 32_000;
+        let (render, mic, _) = station(500 * 160, |i| if i < leak { 0.0008 } else { 0.05 }, 0..0);
+        let mut vp = VoiceProcessor::new();
+        let (out, clean) = run(&mut vp, &render, &mic);
+        assert!(clean[leak / 160 - 1]);
+        let back = clean[leak / 160..].iter().position(|&c| !c).expect("эхо не заметили");
+        assert!(back <= 100, "заметили через {back} кадров");
+        let tail = 64_000..80_000;
+        assert!(rms(&out[tail.clone()]) < rms(&mic[tail]) * 0.3);
+
+        let mut vp = VoiceProcessor::new();
+        vp.trust_firmware(true);
+        vp.distrust_firmware();
+        assert!(!vp.firmware_clean());
+        assert!(!run(&mut vp, &render[leak..], &mic[leak..]).1.contains(&true), "эхо приняли за чистый звук");
+    }
+
+    /// В шумной комнате тихого остатка не бывает: сравниваем с её обычным фоном.
+    #[test]
+    fn room_noise_is_not_an_echo_leak() {
+        let mut echo = FirmwareEcho::default();
+        for _ in 0..200 {
+            assert!(!echo.observe(0.0, 40.0));
+        }
+        assert!((0..100).any(|_| echo.observe(3000.0, 45.0)));
+        // Закрытый микрофон ничего не говорит об эхе.
+        let mut echo = FirmwareEcho::default();
+        assert!(!(0..300).any(|_| echo.observe(3000.0, 0.0)));
     }
 
     #[test]

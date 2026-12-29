@@ -1,5 +1,6 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, toast } from "#helpers/core.js";
   import { household } from "#state/house.js";
   let name=$state(null), password=$state(""), target=$state(""), busy=$state(""), text=$state(""), mode=$state("message"), minutes=$state(5);
@@ -21,6 +22,7 @@
       if(op==="password")toast("Колонки с этим паролем объединятся сами");
       if(op==="name")name=null;
       if(op==="note_voice")toast("Озвучка сообщений сохранена");
+      if(op==="sync_volume")toast(body==="on"?"Синхронизация громкости включена":"Синхронизация громкости выключена");
       if(op==="sync_facts"||op==="sync_characters")toast(body==="on"?"Обмен разрешён на этой колонке":"Обмен отключён. Полученные записи сохранены");
       if(op==="message"||op==="schedule")text="";
       if(data.answer||op==="name")toast(data.answer||"Имя сохранено");
@@ -164,6 +166,14 @@
               <small>{audioStatus}</small>
             </div>
           {/if}
+          <div class="f">
+            <label for="house-sync-volume">Синхронизация громкости</label>
+            <SettingSelect id="house-sync-volume" label="Синхронизация громкости"
+              value={Boolean($household.sync_volume ?? audio?.sync_volume)}
+              disabled={!!busy}
+              onchange={on => run("sync_volume", on ? "on" : "off")} />
+            <small>Менять громкость сразу на всех колонках стереопары — с кнопок, голосом и из панели.</small>
+          </div>
         </div>
       </section>
     {/if}
@@ -185,7 +195,7 @@
       {#if $household.linked}
         <div class="f">
           <label for="house-unlink">Отключить от дома</label>
-          <button id="house-unlink" class="btn ghost danger" disabled={!!busy} onclick={()=>{if(confirm("Отключить эту колонку от дома?"))run("unlink")}}>Отключить</button>
+          <button id="house-unlink" class="btn ghost danger" disabled={!!busy} onclick={async()=>{if(await ask("Отключить эту колонку от дома?"))run("unlink")}}>Отключить</button>
           <small>Колонка перестанет видеть остальные, пока вы снова не объедините её паролем.</small>
         </div>
       {/if}

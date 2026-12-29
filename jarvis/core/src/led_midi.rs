@@ -1,6 +1,7 @@
 use crate::led::rgb_pwm;
+use crate::music::PluginDisplayMode;
 use crate::music_meter::{BANDS, Sound};
-use crate::settings::{AliceSpectrum, MusicDisplayStyle, MusicLedMode};
+use crate::settings::{AliceSpectrum, MusicLedMode};
 use serde::Deserialize;
 use std::{
     fs::{self, File, OpenOptions},
@@ -32,7 +33,7 @@ pub struct MusicLook {
     /// Подсветка кольца и логотипа во время музыки (отдельно от дисплея).
     pub ring_enabled: bool,
     pub mode: MusicLedMode,
-    pub display: MusicDisplayStyle,
+    pub display: PluginDisplayMode,
     /// Режим «Как у Алисы»: пресет её анимации спектра вместо капель.
     pub alice_preset: AliceSpectrum,
 }
@@ -285,6 +286,12 @@ impl<const PIXELS: usize> Strip<PIXELS> {
         Some(Self { file, channels, physical_pixels, dirty: false, dim: 1.0, shown: [[0.0; 3]; PIXELS], from: None, sent: Vec::new() })
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(path: &Path) -> Self {
+        let file = OpenOptions::new().read(true).write(true).open(path).unwrap();
+        Self { file, channels: [0, 1, 2], physical_pixels: PIXELS, dirty: false, dim: 1.0, shown: [[0.0; 3]; PIXELS], from: None, sent: Vec::new() }
+    }
+
     /// Что сейчас горит: линейные цвета 0..1 после яркости и перехода.
     pub fn shown(&self) -> &[Rgb; PIXELS] {
         &self.shown
@@ -420,9 +427,9 @@ const GRAVITY: f64 = 4.5;
 const PEAK_GRAVITY: f64 = 2.2;
 
 impl Equalizer {
-    pub fn frame(&mut self, style: MusicDisplayStyle, sound: &Sound) -> Frame {
+    pub fn frame(&mut self, style: PluginDisplayMode, sound: &Sound) -> Frame {
         let mut frame = [0u8; SEGMENTS.len()];
-        if style == MusicDisplayStyle::Off {
+        if style != PluginDisplayMode::Bars {
             return frame;
         }
         let dt = sound.dt.clamp(0.001, 0.1);
@@ -624,6 +631,312 @@ pub fn number_frame(value: u32, right: bool, level: u8) -> Frame {
         }
     }
     frame
+}
+
+/// Что именно показывают 4 разряда дисплея в режиме прогресса воспроизведения.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockView {
+    /// Время `ММ:СС` (до часа) или `ЧЧ:ММ` (от часа) с двоеточием.
+    Time(u8, u8),
+    /// Номер главы и общее число глав (`2-16` на 7-сегм. дисплее, `2/16` на матрице Станции 3).
+    Chapter { current: u32, total: u32 },
+    /// Произвольный короткий текст от плагина (до 4 знакомест; длиннее — бегущей строкой на Миди/Мини 3).
+    Text([[bool; 7]; 4]),
+}
+
+/// 7-сегментная маска произвольного короткого текста (до 4 знакомест) для экрана часов.
+pub fn text_digits_mask(text: &str) -> Option<[[bool; 7]; 4]> {
+    let mut glyphs = Vec::new();
+    for c in text.trim().chars().take(16).flat_map(char::to_lowercase) {
+        for &g in title_glyph(c) {
+            if !g.is_empty() || glyphs.last().is_some_and(|s| *s != "") {
+                glyphs.push(g);
+            }
+        }
+        if glyphs.len() >= 4 {
+            break;
+        }
+    }
+    if glyphs.last() == Some(&"") {
+        glyphs.pop();
+    }
+    if glyphs.is_empty() {
+        return None;
+    }
+    let mut mask = [[false; 7]; 4];
+    for (digit, g) in glyphs.into_iter().take(4).enumerate() {
+        for b in g.bytes() {
+            mask[digit][(b - b'a') as usize] = true;
+        }
+    }
+    Some(mask)
+}
+
+/// Прошедшее время на 4-разрядном дисплее: до часа — `ММ:СС`, от часа — `ЧЧ:ММ`.
+pub fn elapsed_digits(pos_s: f64) -> (u8, u8) {
+    let s = if pos_s.is_finite() { pos_s.max(0.0).floor() as u64 } else { 0 };
+    if s >= 3600 {
+        ((s / 3600).min(99) as u8, ((s % 3600) / 60) as u8)
+    } else {
+        ((s / 60) as u8, (s % 60) as u8)
+    }
+}
+
+/// Оставшееся время на 4-разрядном дисплее: округление вверх, как у кухонного таймера.
+pub fn remaining_digits(left_s: f64) -> (u8, u8) {
+    let s = if left_s.is_finite() { left_s.max(0.0).ceil() as u64 } else { 0 };
+    if s >= 3600 {
+        ((s / 3600).min(99) as u8, ((s % 3600) / 60) as u8)
+    } else {
+        ((s / 60) as u8, (s % 60) as u8)
+    }
+}
+
+/// Цикл показа на экране: 5,5 с время, 2,5 с номер главы (если есть и включён).
+const PROGRESS_CYCLE_MS: u128 = 8_000;
+const PROGRESS_TIME_MS: u128 = 5_500;
+
+pub fn progress_view(
+    style: PluginDisplayMode,
+    p: &crate::music::PlaybackProgress,
+    show_chapter: bool,
+    since_cycle_start: Duration,
+) -> Option<ClockView> {
+    if !style.is_progress() {
+        return None;
+    }
+    let use_total = matches!(style, PluginDisplayMode::TotalElapsed | PluginDisplayMode::TotalRemaining);
+    let (pos, dur) = match (use_total, p.total_pos, p.total_dur) {
+        (true, Some(tp), Some(td)) if td > 0.0 => (tp, td),
+        _ => (p.pos, p.dur),
+    };
+    let time = match style {
+        PluginDisplayMode::Elapsed | PluginDisplayMode::TotalElapsed => {
+            let clamped = if dur > 0.0 { pos.min(dur) } else { pos };
+            elapsed_digits(clamped)
+        }
+        PluginDisplayMode::Remaining | PluginDisplayMode::TotalRemaining => {
+            if dur <= 0.0 {
+                return None;
+            }
+            remaining_digits((dur - pos).max(0.0))
+        }
+        _ => return None,
+    };
+    if show_chapter
+        && let (Some(current), Some(total)) = (p.chapter, p.chapters)
+        && current > 0
+        && total > 0
+        && (since_cycle_start.as_millis() % PROGRESS_CYCLE_MS) >= PROGRESS_TIME_MS
+    {
+        return Some(ClockView::Chapter { current, total });
+    }
+    Some(ClockView::Time(time.0, time.1))
+}
+
+fn digit_mask(d: u8) -> [bool; 7] {
+    let mut m = [false; 7];
+    for b in DIGIT_SHAPES[(d % 10) as usize].bytes() {
+        m[(b - b'a') as usize] = true;
+    }
+    m
+}
+
+/// 7-сегментная маска номера главы для 4-разрядного экрана.
+/// При `has_center_dash = true` (Миди, Мини 3, Станция 3): до 99 глав — `[ ][2]` и `[1][6]`
+/// с отдельным центральным разделителем (`m1`/`m2`, `DM` или `/` на матрице).
+/// При `has_center_dash = false` (Мини 2 без `m1`/`m2`): при главе 1..9 рисуем дефис
+/// средним сегментом `g` (`2-16`, ` 2-8`), при 10..99 — `12 16` без двоеточия.
+/// Свыше 99 глав: компактная запись `c136` (возвращает `false` — без разделителя).
+pub fn chapter_digits_mask(current: u32, total: u32, has_center_dash: bool) -> ([[bool; 7]; 4], bool) {
+    let blank = [false; 7];
+    let dash = [false, false, false, false, false, false, true]; // только средний сегмент g
+    if current <= 99 && total <= 99 {
+        if !has_center_dash && current < 10 {
+            if total >= 10 {
+                return (
+                    [
+                        digit_mask(current as u8),
+                        dash,
+                        digit_mask((total / 10) as u8),
+                        digit_mask((total % 10) as u8),
+                    ],
+                    false,
+                );
+            }
+            return ([blank, digit_mask(current as u8), dash, digit_mask(total as u8)], false);
+        }
+        let d0 = if current >= 10 { digit_mask((current / 10) as u8) } else { blank };
+        let d1 = digit_mask((current % 10) as u8);
+        let (d2, d3) = if total >= 10 {
+            (digit_mask((total / 10) as u8), digit_mask((total % 10) as u8))
+        } else {
+            (digit_mask(total as u8), blank)
+        };
+        ([d0, d1, d2, d3], has_center_dash)
+    } else {
+        // Буква 'c' (segments a, d, e, f) + до 3 цифр номера текущей главы.
+        let letter_c = [true, false, false, true, true, true, false];
+        let n = current.min(999);
+        let d1 = if n >= 100 { digit_mask((n / 100) as u8) } else { blank };
+        let d2 = if n >= 10 { digit_mask(((n / 10) % 10) as u8) } else { blank };
+        let d3 = digit_mask((n % 10) as u8);
+        ([letter_c, d1, d2, d3], false)
+    }
+}
+
+/// Кадр 45-сегментного дисплея (Миди / Мини 3 / Мини 2) для прогресса воспроизведения или главы.
+pub fn progress_frame(
+    view: ClockView,
+    level: u8,
+    dot: Option<usize>,
+    has_center_dash: bool,
+    scroll: Option<(&TrackTitle, Instant)>,
+) -> Frame {
+    let mut frame = [0u8; SEGMENTS.len()];
+    match view {
+        ClockView::Time(hh, mm) => {
+            let mask = crate::led::clock_digits_mask(hh, mm);
+            for (digit, segs) in mask.iter().enumerate() {
+                for (i, &lit) in segs.iter().enumerate() {
+                    if lit {
+                        frame[digit * 7 + i] = level;
+                    }
+                }
+            }
+            frame[36] = level; // p3 (верхняя точка двоеточия)
+            frame[41] = level; // q3 (нижняя точка двоеточия)
+            if let Some(d) = dot { frame[d] = level; }
+        }
+        ClockView::Chapter { current, total } => {
+            if (current > 99 || total > 99)
+                && let Some((title, now)) = scroll
+            {
+                let mut f = title.frame(now, level);
+                if let Some(d) = dot { f[d] = level; }
+                return f;
+            }
+            let (mask, has_sep) = chapter_digits_mask(current, total, has_center_dash);
+            for (digit, segs) in mask.iter().enumerate() {
+                for (i, &lit) in segs.iter().enumerate() {
+                    if lit {
+                        frame[digit * 7 + i] = level;
+                    }
+                }
+            }
+            if has_sep {
+                frame[32] = level; // m1 (среднее тире между цифрами 2 и 3; на Мини 3 — DM)
+                frame[33] = level; // m2
+            }
+            if let Some(d) = dot { frame[d] = level; }
+        }
+        ClockView::Text(mask) => {
+            if let Some((title, now)) = scroll {
+                let mut f = title.frame(now, level);
+                if let Some(d) = dot { f[d] = level; }
+                return f;
+            }
+            for (digit, segs) in mask.iter().enumerate() {
+                for (i, &lit) in segs.iter().enumerate() {
+                    if lit {
+                        frame[digit * 7 + i] = level;
+                    }
+                }
+            }
+            if let Some(d) = dot { frame[d] = level; }
+        }
+    }
+    frame
+}
+
+#[test]
+fn progress_digits_and_chapter_alternation_work_for_books_and_tracks() {
+    assert_eq!(elapsed_digits(0.4), (0, 0));
+    assert_eq!(elapsed_digits(255.9), (4, 15));
+    assert_eq!(elapsed_digits(3665.0), (1, 1));
+    assert_eq!(remaining_digits(0.2), (0, 1));
+    assert_eq!(remaining_digits(255.0), (4, 15));
+    assert_eq!(remaining_digits(3725.0), (1, 2));
+
+    let book = crate::music::PlaybackProgress {
+        pos: 75.0,
+        dur: 300.0,
+        total_pos: Some(3660.0),
+        total_dur: Some(36000.0),
+        chapter: Some(2),
+        chapters: Some(16),
+        ..Default::default()
+    };
+    // Первые 5,5 с — время, дальше 2,5 с — номер главы.
+    assert_eq!(
+        progress_view(PluginDisplayMode::Elapsed, &book, true, Duration::from_secs(2)),
+        Some(ClockView::Time(1, 15)),
+    );
+    assert_eq!(
+        progress_view(PluginDisplayMode::Remaining, &book, true, Duration::from_secs(2)),
+        Some(ClockView::Time(3, 45)),
+    );
+    assert_eq!(
+        progress_view(PluginDisplayMode::TotalElapsed, &book, true, Duration::from_secs(2)),
+        Some(ClockView::Time(1, 1)),
+    );
+    assert_eq!(
+        progress_view(PluginDisplayMode::TotalRemaining, &book, true, Duration::from_secs(2)),
+        Some(ClockView::Time(8, 59)),
+    );
+    assert_eq!(
+        progress_view(PluginDisplayMode::Remaining, &book, true, Duration::from_secs(6)),
+        Some(ClockView::Chapter { current: 2, total: 16 }),
+    );
+    assert_eq!(
+        progress_view(PluginDisplayMode::Remaining, &book, false, Duration::from_secs(6)),
+        Some(ClockView::Time(3, 45)),
+    );
+
+    // Обычный трек без total_pos/total_dur в режиме TotalRemaining откатывается на остаток трека.
+    let track = crate::music::PlaybackProgress {
+        pos: 30.0, dur: 180.0, ..Default::default()
+    };
+    assert_eq!(
+        progress_view(PluginDisplayMode::TotalRemaining, &track, true, Duration::from_secs(6)),
+        Some(ClockView::Time(2, 30)),
+    );
+    // Прямой эфир без длительности: для Remaining возвращаем None (остаются часы).
+    let stream = crate::music::PlaybackProgress {
+        pos: 42.0, dur: 0.0, ..Default::default()
+    };
+    assert_eq!(progress_view(PluginDisplayMode::Remaining, &stream, true, Duration::ZERO), None);
+    assert_eq!(progress_view(PluginDisplayMode::Elapsed, &stream, true, Duration::ZERO), Some(ClockView::Time(0, 42)));
+
+    // Кадр главы 2/16 на Миди/Мини 3: первый разряд пустой, двоеточие выключено, горит среднее тире m1/m2.
+    let ch_frame = progress_frame(ClockView::Chapter { current: 2, total: 16 }, 50, None, true, None);
+    assert!(ch_frame[..7].iter().all(|&v| v == 0));
+    assert!(ch_frame[7..14].iter().any(|&v| v == 50));
+    assert_eq!(ch_frame[32], 50);
+    assert_eq!(ch_frame[33], 50);
+    assert_eq!(ch_frame[36], 0);
+    assert_eq!(ch_frame[41], 0);
+
+    // Кадр главы 2/16 на Мини 2 (без m1/m2): рисуется `2-16` через средний сегмент g во втором разряде.
+    let mini2_ch = progress_frame(ClockView::Chapter { current: 2, total: 16 }, 50, None, false, None);
+    assert!(mini2_ch[..7].iter().any(|&v| v == 50)); // '2'
+    assert_eq!(&mini2_ch[7..14], &[0, 0, 0, 0, 0, 0, 50]); // '-'
+    assert_eq!(mini2_ch[32], 0);
+    assert_eq!(mini2_ch[36], 0);
+    // Глава 2/8 на Мини 2: ` 2-8`.
+    let (mini2_small, sep) = chapter_digits_mask(2, 8, false);
+    assert!(!sep);
+    assert_eq!(mini2_small[0], [false; 7]);
+    assert_eq!(mini2_small[2], [false, false, false, false, false, false, true]);
+
+    // Произвольный текст от плагина (`2-16` / `ch 5`): двоеточие выключено.
+    let custom_mask = text_digits_mask("ch 5").unwrap();
+    assert_eq!(custom_mask[0], [true, false, false, true, true, true, false]); // 'c'
+    assert_eq!(custom_mask[2], [false; 7]); // пробел
+    let custom_frame = progress_frame(ClockView::Text(custom_mask), 60, None, false, None);
+    assert_eq!(custom_frame[36], 0);
+    assert_eq!(custom_frame[41], 0);
+    assert!(custom_frame[21..28].iter().any(|&v| v == 60));
 }
 
 /// Соседние столбики не бывают одинаковыми: если два рядом почти равны, тот, что тише,
@@ -882,6 +1195,10 @@ struct Live {
 
 const REFRESH: Duration = Duration::from_millis(100);
 const LIVE_FRAME: Duration = Duration::from_millis(33);
+/// Как часто сверяем яркость двух контроллеров дисплея Миди.
+const DRIVE_CHECK: Duration = Duration::from_secs(1);
+/// Запись яркости теряется по дороге к контроллеру, а файл помнит её как удачную. Поэтому повторяем.
+const DRIVE_REPEAT: Duration = Duration::from_secs(10);
 
 pub struct Display {
     sync: Vec<PathBuf>,
@@ -892,6 +1209,69 @@ pub struct Display {
     live: Option<Live>,
     /// Приглушение по освещённости комнаты (1 — как есть).
     dim: f64,
+    drive: Option<Drive>,
+}
+
+/// Общая яркость двух контроллеров дисплея Миди. Алиса меняет её по датчику света, каждому по очереди.
+struct Drive {
+    paths: [PathBuf; 2],
+    /// Общий ток левого контроллера, если у правого его нет: держим на полном.
+    full: Option<PathBuf>,
+    seen: Option<[u8; 2]>,
+    checked: Option<Instant>,
+    written: Option<Instant>,
+}
+
+impl Drive {
+    fn at(i2c: &Path) -> Option<Self> {
+        let chips = ["3-0037", "3-0021"].map(|chip| i2c.join(chip));
+        let paths = chips.each_ref().map(|chip| chip.join("current"));
+        // Без своего общего тока правый контроллер всегда на полном, а левый прошивка держит на 160 из 255 (#361).
+        let gcc = chips.map(|chip| chip.join("gcc"));
+        let full = (gcc[0].is_file() && !gcc[1].is_file()).then(|| gcc[0].clone());
+        paths.iter().all(|p| p.is_file()).then_some(Self { paths, full, seen: None, checked: None, written: None })
+    }
+
+    fn balance(&mut self, alice: bool, now: Instant) {
+        if self.checked.is_some_and(|at| now.saturating_duration_since(at) < DRIVE_CHECK) {
+            return;
+        }
+        self.checked = Some(now);
+        let read = |p: &PathBuf| fs::read_to_string(p).ok()?.trim().parse::<u8>().ok();
+        if let Some(full) = &self.full
+            && read(full).is_some_and(|v| v != u8::MAX)
+        {
+            let _ = fs::write(full, u8::MAX.to_string());
+        }
+        let (Some(first), Some(second)) = (read(&self.paths[0]), read(&self.paths[1])) else { return };
+        let levels = [first, second];
+        let level = drive_level(self.seen, levels, alice);
+        let levels = level.map_or(levels, |v| [v; 2]);
+        self.seen = Some(levels);
+        let repeat = self.written.is_none_or(|at| now.saturating_duration_since(at) >= DRIVE_REPEAT);
+        if level.is_some() || repeat {
+            self.written = Some(now);
+            for (path, level) in self.paths.iter().zip(levels) {
+                let _ = fs::write(path, level.to_string());
+            }
+        }
+    }
+}
+
+/// Какую яркость поставить обоим контроллерам; None — трогать нечего.
+fn drive_level(seen: Option<[u8; 2]>, now: [u8; 2], alice: bool) -> Option<u8> {
+    if !alice {
+        return (now != [u8::MAX; 2]).then_some(u8::MAX);
+    }
+    if now[0] == now[1] {
+        return None;
+    }
+    // Алиса пишет в контроллеры по очереди, и одна запись может потеряться: верна та яркость, что изменилась.
+    match seen.map(|old| [old[0] != now[0], old[1] != now[1]]) {
+        Some([true, false]) => Some(now[0]),
+        Some([false, true]) => Some(now[1]),
+        _ => Some(now[0].min(now[1])),
+    }
 }
 
 impl Display {
@@ -915,15 +1295,25 @@ impl Display {
             });
             (vec![pickle], channels)
         } else {
-            let prefix = ["cucumber", "pickle", "mini3pro", "orion"].into_iter()
-                .find(|p| base.join(format!("{p}:sync:clock-0/brightness")).is_file())?;
-            let sync = [0, 1].map(|i| base.join(format!("{prefix}:sync:clock-{i}/brightness")));
+            let committed = ["cucumber", "pickle", "mini3pro", "orion"].into_iter()
+                .find(|p| base.join(format!("{p}:sync:clock-0/brightness")).is_file());
+            // Заводская прошивка Миди (factory-6): узлов общей записи нет, сегменты пишутся сразу (#383).
+            let prefix = committed.or_else(|| base.join("cucumber:white:clock-a1/brightness").is_file().then_some("cucumber"))?;
+            let sync: Vec<_> = committed.map(|p| [0, 1].map(|i| base.join(format!("{p}:sync:clock-{i}/brightness"))))
+                .into_iter().flatten().collect();
             let channels = SEGMENTS.map(|segment| Some(base.join(format!("{prefix}:white:clock-{segment}/brightness"))));
-            (sync.to_vec(), channels)
+            (sync, channels)
         };
+        let drive = base.join("cucumber:sync:clock-0/brightness").is_file()
+            .then(|| Drive::at(Path::new("/sys/bus/i2c/devices"))).flatten();
         sync.iter().chain(channels.iter().flatten()).all(|p| p.is_file()).then_some(Self {
-            sync, channels, current: None, saved: None, last_frame: None, live: None, dim: 1.0,
+            sync, channels, current: None, saved: None, last_frame: None, live: None, dim: 1.0, drive,
         })
+    }
+
+    /// Держит оба контроллера дисплея на одной яркости: без этого часть цифр бывает заметно ярче.
+    pub fn balance(&mut self, alice: bool, now: Instant) {
+        if let Some(drive) = &mut self.drive { drive.balance(alice, now); }
     }
 
     /// Превью из панели: всегда поверх событий; None — остановить и вернуть дисплей.
@@ -1106,7 +1496,7 @@ impl Display {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::led::gamma_brightness;
     use super::*;
 
@@ -1144,6 +1534,34 @@ mod tests {
         assert_eq!(fs::read_to_string(node("sync:clock")).unwrap(), "0");
         display.restore();
         assert_eq!(fs::read_to_string(node("white:clockA0")).unwrap(), "0");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)] // имена светодиодов с двоеточием
+    #[test]
+    fn factory_midi_without_commit_nodes_still_has_a_display() {
+        let dir = std::env::temp_dir().join(format!("factory-clock-{}", std::process::id()));
+        let node = |name: &str| dir.join(format!("cucumber:{name}/brightness"));
+        let create = |name: &str| {
+            let path = node(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "0").unwrap();
+        };
+        for segment in &SEGMENTS[..44] {
+            create(&format!("white:clock-{segment}"));
+        }
+        assert!(Display::discover_at(&dir).is_none(), "не все сегменты на месте");
+        create("white:clock-deg");
+        let mut display = Display::discover_at(&dir).unwrap();
+        assert!(display.live([100; SEGMENTS.len()], Instant::now()));
+        assert_eq!(fs::read_to_string(node("white:clock-g4")).unwrap(), "255");
+        display.restore();
+        assert_eq!(fs::read_to_string(node("white:clock-g4")).unwrap(), "0");
+        // Один узел общей записи из двух — неизвестная схема, не трогаем.
+        create("sync:clock-0");
+        assert!(Display::discover_at(&dir).is_none());
+        create("sync:clock-1");
+        assert!(Display::discover_at(&dir).is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1187,6 +1605,91 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    /// Дисплей из обычных файлов.
+    pub(crate) fn file_display(dir: &Path) -> Display {
+        fs::create_dir_all(dir).unwrap();
+        let channels = SEGMENTS.map(|name| Some(dir.join(name)));
+        for p in channels.iter().flatten() { fs::write(p, "0").unwrap(); }
+        Display {
+            channels, sync: vec![dir.join("sync-a"), dir.join("sync-b")],
+            current: None, saved: None, live: None, last_frame: None, dim: 1.0,
+            drive: Some(Drive { paths: [dir.join("current-a"), dir.join("current-b")], full: None, seen: None, checked: None, written: None }),
+        }
+    }
+
+    #[test]
+    fn both_halves_of_the_clock_keep_one_brightness() {
+        // Фото из чата: три последние секции ярко, остальные по освещённости комнаты.
+        assert_eq!(drive_level(None, [13, 255], true), Some(13));
+        // Алиса изменила яркость, вторая запись потерялась: верим той, что изменилась.
+        assert_eq!(drive_level(Some([172, 172]), [170, 172], true), Some(170));
+        assert_eq!(drive_level(Some([13, 13]), [13, 200], true), Some(200));
+        assert_eq!(drive_level(Some([13, 13]), [40, 40], true), None);
+        // Без Алисы яркостью управляет сам Джарвис, контроллеры на полной.
+        assert_eq!(drive_level(Some([13, 13]), [13, 13], false), Some(255));
+        assert_eq!(drive_level(None, [255, 255], false), None);
+
+        let dir = std::env::temp_dir().join(format!("midi-drive-{}", std::process::id()));
+        let mut d = file_display(&dir);
+        let (a, b) = (dir.join("current-a"), dir.join("current-b"));
+        let both = || [&a, &b].map(|p| fs::read_to_string(p).unwrap().trim().parse::<u8>().unwrap());
+        fs::write(&a, "13\n").unwrap();
+        fs::write(&b, "255\n").unwrap();
+        let t0 = Instant::now();
+        d.balance(true, t0);
+        assert_eq!(both(), [13, 13]);
+        // Каждый кадр файлы не читаем, но через секунду расхождение замечаем.
+        fs::write(&b, "90").unwrap();
+        d.balance(true, t0 + Duration::from_millis(100));
+        assert_eq!(both(), [13, 90]);
+        d.balance(true, t0 + Duration::from_millis(1100));
+        assert_eq!(both(), [90, 90]);
+        // Запись могла не дойти до контроллера, хотя файл её помнит: раз в 10 секунд повторяем.
+        fs::write(&a, "90\n").unwrap();
+        d.balance(true, t0 + Duration::from_millis(3000));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "90\n");
+        d.balance(true, t0 + Duration::from_millis(11_200));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "90");
+        d.balance(false, t0 + Duration::from_millis(12_300));
+        assert_eq!(both(), [255, 255]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn left_digits_are_not_dimmer_when_the_right_controller_has_no_global_current() {
+        let dir = std::env::temp_dir().join(format!("midi-gcc-{}", std::process::id()));
+        let (left, right) = (dir.join("3-0037"), dir.join("3-0021"));
+        for d in [&left, &right] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("current"), "255").unwrap();
+        }
+        let gcc = || [&left, &right].map(|d| fs::read_to_string(d.join("gcc")).ok());
+        let was = |a: Option<&str>, b: Option<&str>| [a.map(String::from), b.map(String::from)];
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        // Общего тока нет ни у одного: писать некуда.
+        Drive::at(&dir).unwrap().balance(true, at(0));
+        assert_eq!(gcc(), was(None, None));
+        // Есть только у левого: правый всегда на полном, значит, и левому нужен полный.
+        fs::write(left.join("gcc"), "160\n").unwrap();
+        let mut drive = Drive::at(&dir).unwrap();
+        drive.balance(true, at(0));
+        assert_eq!(gcc(), was(Some("255"), None));
+        // Прошивка вернула своё: поправляем, но не каждый кадр.
+        fs::write(left.join("gcc"), "160").unwrap();
+        drive.balance(true, at(100));
+        assert_eq!(gcc(), was(Some("160"), None));
+        drive.balance(true, at(1100));
+        assert_eq!(gcc(), was(Some("255"), None));
+        // Есть у обоих, цифры и так ровные: не трогаем.
+        for d in [&left, &right] { fs::write(d.join("gcc"), "160").unwrap(); }
+        let mut drive = Drive::at(&dir).unwrap();
+        for ms in [0, 1100] { drive.balance(true, at(ms)); }
+        assert_eq!(gcc(), was(Some("160"), Some("160")));
+        assert!(Drive::at(&dir.join("нет")).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn idle_clock_rewrites_missing_segments_and_releases_both_controllers() {
         let dir = std::env::temp_dir().join(format!("midi-clock-{}", std::process::id()));
@@ -1194,7 +1697,7 @@ mod tests {
         let mut d = Display {
             channels: SEGMENTS.map(|name| Some(dir.join(name))),
             sync: vec![dir.join("sync-a"), dir.join("sync-b")],
-            current: None, saved: None, live: None, last_frame: None, dim: 1.0,
+            current: None, saved: None, live: None, last_frame: None, dim: 1.0, drive: None,
         };
         let mut f = [0; SEGMENTS.len()];
         f[..28].fill(100);
@@ -1361,7 +1864,7 @@ mod tests {
         let mut look = MusicLook {
             colors: [[1.0, 0.3, 0.1], [1.0, 0.4, 0.1], [0.2, 0.1, 1.0]],
             count: 3, brightness: 100, ring_enabled: true, mode: MusicLedMode::CoverThree,
-            display: MusicDisplayStyle::Off, alice_preset: AliceSpectrum::Ball,
+            display: PluginDisplayMode::Off, alice_preset: AliceSpectrum::Ball,
         };
         for count in 1..=3 {
             look.count = count;
@@ -1412,7 +1915,7 @@ mod tests {
         assert!(big.frames[FPS as usize][7..21].iter().all(|&v| v == 0));
     }
 
-    fn settle(style: MusicDisplayStyle, sound: &Sound) -> Frame {
+    fn settle(style: PluginDisplayMode, sound: &Sound) -> Frame {
         let mut eq = Equalizer::default();
         let mut frame = [0; SEGMENTS.len()];
         for _ in 0..30 {
@@ -1424,7 +1927,7 @@ mod tests {
     #[test]
     fn equalizer_uses_only_horizontal_lines_and_degree_for_bass() {
         let horizontal: Vec<usize> = (0..4).flat_map(|d| [d * 7, d * 7 + 3, d * 7 + 6]).chain(28..34).collect();
-        for style in [MusicDisplayStyle::Bars] {
+        for style in [PluginDisplayMode::Bars] {
             let mut sound = bass_only();
             sound.bands = [1.0; BANDS];
             sound.hats = 1.0;
@@ -1439,21 +1942,21 @@ mod tests {
             sound.kick = 0.0;
             assert_eq!(settle(style, &sound)[DEGREE], 0, "градус — только бас");
         }
-        let frame = settle(MusicDisplayStyle::Bars, &bass_only());
+        let frame = settle(PluginDisplayMode::Bars, &bass_only());
         assert!([0, 3, 6].iter().all(|&s| frame[s] > 0), "первая цифра — бас, полный столбик");
         assert!([21, 24, 27].iter().all(|&s| frame[s] == 0), "верхов нет — там темно");
         let mut treble = Sound { dt: 1.0 / 60.0, ..Sound::default() };
         treble.bands[10] = 1.0;
         treble.bands[11] = 0.8;
-        let frame = settle(MusicDisplayStyle::Bars, &treble);
+        let frame = settle(PluginDisplayMode::Bars, &treble);
         assert!([21, 24, 27].iter().all(|&s| frame[s] > 0), "правая цифра — верха, тоже полный столбик");
         let mut low = bass_only();
         low.kick = 0.0;
         low.bands[0] = 0.3;
         low.bands[1] = 0.3;
-        let frame = settle(MusicDisplayStyle::Bars, &low);
+        let frame = settle(PluginDisplayMode::Bars, &low);
         assert!(frame[3] > 0 && frame[0] == 0, "низкий столбик: нижняя полоса есть, верхней нет");
-        assert!(settle(MusicDisplayStyle::Off, &bass_only()).iter().all(|&v| v == 0));
+        assert!(settle(PluginDisplayMode::Off, &bass_only()).iter().all(|&v| v == 0));
     }
 
     #[test]
@@ -1475,7 +1978,7 @@ mod tests {
         let mut sound = Sound { dt: 1.0 / 60.0, ..Sound::default() };
         sound.bands = [0.6; BANDS];
         for _ in 0..30 {
-            let frame = eq.frame(MusicDisplayStyle::Bars, &sound);
+            let frame = eq.frame(PluginDisplayMode::Bars, &sound);
             let columns: Vec<[u8; 3]> = [0usize, 1, 2, 3, 4, 5].iter().map(|&k| {
                 let rows = match k {
                     0 => [3, 6, 0],
@@ -1494,7 +1997,7 @@ mod tests {
         // в тишине все тёмные — это можно
         let silent = Sound { dt: 1.0 / 60.0, ..Sound::default() };
         let mut eq = Equalizer::default();
-        assert!(eq.frame(MusicDisplayStyle::Bars, &silent).iter().all(|&v| v == 0));
+        assert!(eq.frame(PluginDisplayMode::Bars, &silent).iter().all(|&v| v == 0));
     }
 
     #[test]
@@ -1504,13 +2007,13 @@ mod tests {
         loud.kick = 0.0;
         loud.bands = [1.0; BANDS];
         for _ in 0..30 {
-            eq.frame(MusicDisplayStyle::Bars, &loud);
+            eq.frame(PluginDisplayMode::Bars, &loud);
         }
         let silent = Sound { dt: 1.0 / 60.0, ..Sound::default() };
         let mut heights = vec![];
         let mut capped = false;
         for _ in 0..90 {
-            let frame = eq.frame(MusicDisplayStyle::Bars, &silent);
+            let frame = eq.frame(PluginDisplayMode::Bars, &silent);
             heights.push(eq.height[2]);
             capped |= frame[14] > 0 && frame[14 + 3] == 0;
         }

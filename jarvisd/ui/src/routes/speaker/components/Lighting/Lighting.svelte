@@ -24,7 +24,21 @@
     ["bars", "Столбики"],
     ["eyes", "Глаза в такт музыке"],
     ["title", "Название трека"],
+    ["elapsed", "От начала трека"],
+    ["remaining", "До конца трека"],
     ["off", "Часы"],
+  ];
+  const orionStyles = [
+    ["orion_spectrum", "Спектр · 21 столбик"],
+    ["orion_columns", "Столбики · 11 с зазорами"],
+    ["orion_mirror", "Зеркало · бас в центре"],
+    ["orion_pulse", "Пульс · от середины"],
+    ["orion_wave", "Волна · с отражением"],
+  ];
+  const clockDisplayStyles = [
+    ["off", "Часы"],
+    ["elapsed", "От начала трека"],
+    ["remaining", "До конца трека"],
   ];
   const eyeStyles = [
     ["small", "Человечек с ручками"],
@@ -36,7 +50,6 @@
 </script>
 
 <script>
-  import Fold from "#components/Fold.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
   import SettingRange from "#components/SettingRange.svelte";
   import { onMount } from "svelte";
@@ -60,7 +73,10 @@
   let musicColor = $state(led.music_color || "#8d5cff");
   let musicBrightness = $state(led.music_brightness || 100);
   let ringBrightness = $state(led.brightness || 45);
-  let musicDisplay = $state(displayStyles.some(([id]) => id === led.music_display) ? led.music_display : "bars");
+  let clockOptions = $derived(S.speaker.model_id === "station3"
+    ? [clockDisplayStyles[0], ...orionStyles, ...clockDisplayStyles.slice(1)] : clockDisplayStyles);
+  let musicDisplay = $state([...displayStyles, ...orionStyles].some(([id]) => id === led.music_display) ? led.music_display : "bars");
+  let clockMusicDisplay = $derived(clockOptions.some(([id]) => id === musicDisplay) ? musicDisplay : "off");
   let alicePreset = $state(led.alice_preset || "ball");
   let eyes = $state(led.eyes !== false);
   let eyeStyle = $state(eyeStyles.some(([id]) => id === led.eye_style) ? led.eye_style : "small");
@@ -69,12 +85,15 @@
   let aliceAnimations = $state(led.alice_animations !== false);
   let withAlice = $derived(!S.settings.standalone_no_alice);
   let lamp = $state(null);
+  let ownLamps = $state([]);
+  let lampsKnown = false;
   let lightSensor = $state(null);
   let ambient = $state(null);
   let lampVersion = 0;
   let saving = $state("");
   let supportsMusic = $derived(($speaker?.speaker || S.speaker)?.music_lighting);
   let supportsDisplay = $derived(($speaker?.speaker || S.speaker)?.display_animation);
+  let supportsClockDisplay = $derived(($speaker?.speaker || S.speaker)?.clock_display);
   let ledPatterns = $derived($speaker?.speaker?.led_patterns || S.speaker?.led_patterns || { available: false, names: [] });
 
   onMount(() => {
@@ -85,6 +104,8 @@
         try {
           const state = await api("GET", "/api/leds/lamp", undefined, { signal });
           if (version === lampVersion && saving !== "lamp") lamp = state?.lamp || null;
+          ownLamps = lamps.filter(([id]) => state?.lamps?.includes(id));
+          lampsKnown = true;
           lightSensor = !!state?.light_sensor;
           ambient = state?.ambient;
         } catch {
@@ -92,7 +113,7 @@
           ambient = null;
         }
       }
-      if (!signal.aborted && (lightSensor || supportsMusic)) timer = setTimeout(refresh, autoBrightness ? 1000 : 3000);
+      if (!signal.aborted && (!lampsKnown || lightSensor || ownLamps.length)) timer = setTimeout(refresh, autoBrightness ? 1000 : 3000);
     }
     if (available) void refresh();
     return () => { clearTimeout(timer); controller.abort(); };
@@ -157,33 +178,64 @@
   {/if}
 {/snippet}
 
+{#snippet lampField()}
+  {#if ownLamps.length === 1}
+    {@const [id, title] = ownLamps[0]}
+    <div class="f">
+      <label for="led-lamp">{title}</label>
+      <SettingSelect id="led-lamp" label={title} value={lamp === id} disabled={!!saving} onchange={(on) => setLamp(on ? id : null)} />
+      <small>Светит сверху, на индикаторе Алисы, пока не выключите. Во время разговора уступает ему место. Можно и голосом: «включи лава-лампу».</small>
+    </div>
+  {:else if ownLamps.length}
+    <div class="f">
+      <label for="led-lamp">Ночник</label>
+      <SettingSelect id="led-lamp" label="Ночник и лампы" value={lamp || ""} options={[["", "Выключен"], ...ownLamps]}
+        disabled={!!saving} onchange={(id) => setLamp(id || null)} />
+    </div>
+  {/if}
+{/snippet}
+
 <div class={styles.lighting}>
-  {#if available && supportsMusic}
+  {#if !station2}
     <section class="sec">
+      <div class="sec-h"><h2>Часы</h2></div>
       <div class="sec-b">
-        <div class="f">
-          <label for="led-lamp">Ночник</label>
-          <SettingSelect id="led-lamp" label="Ночник и лампы" value={lamp || ""} options={[["", "Выключен"], ...lamps]}
-            disabled={!!saving} onchange={(id) => setLamp(id || null)} />
-        </div>
+        {@render clockFields(!autoBrightness || lightSensor === false)}
+        {@render autoBrightnessField()}
+        {#if supportsClockDisplay && !supportsDisplay}
+          {#if S.speaker.model_id === "station3"}
+            <div class="f">
+              <label for="orion-eyes">Мимика Джарвиса во время разговора</label>
+              <SettingSelect id="orion-eyes" label="Мимика Джарвиса во время разговора" value={eyes} disabled={!!saving}
+                onchange={(next) => toggle(next, "eyes", (v) => eyes = v)} />
+              <small>Глаза появляются вместо часов, когда экраном управляет Джарвис. Громкость и таймер остаются поверх мимики.</small>
+            </div>
+          {/if}
+          <div class="f">
+            <label for="led-clock-music-display">Во время воспроизведения</label>
+            <SettingSelect id="led-clock-music-display" label="Во время воспроизведения" options={clockOptions} value={clockMusicDisplay} disabled={!!saving}
+              onchange={(id) => change("music_display", { music_display: id }, () => musicDisplay = id)} />
+            {#if S.speaker.model_id === "station3"}
+              <small>Эквалайзер реагирует на звук колонки. При паузе возвращаются часы. Громкость, таймер и мимика имеют приоритет.</small>
+            {:else}
+              <small>Показывает время от начала или до конца трека вместо часов. Плагины (например, аудиокниги) могут задавать свой режим.</small>
+            {/if}
+          </div>
+        {/if}
       </div>
     </section>
-  {/if}
-  {#if !station2}
-  <Fold kind="sec" key="light-clock" title="Часы">
-      {@render clockFields(!autoBrightness || lightSensor === false)}
-      {@render autoBrightnessField()}
-  </Fold>
   {/if}
   {#if !available && (station2 || S.speaker.model_id === "mini3pro")}
     <p class="note">Прошивка не предоставила доступ к подсветке. Для проверки откройте «Логи» и скачайте отчёт об оборудовании.</p>
   {/if}
-  {#if S.speaker.model_id === "station3" && !supportsMusic && !supportsDisplay}
+  {#if S.speaker.model_id === "station3" && !supportsMusic && !supportsClockDisplay}
     <p class="note">Для Станции 3 передняя матрица и фоновая подсветка зависят от драйверов прошивки. Откройте «Логи» и скачайте отчёт об оборудовании — в нём сохранится список устройств подсветки для добавления поддержки.</p>
   {/if}
   {#if available}
     {#if withAlice && !station2}
-      <Fold kind="sec" key="light-alice" title="Алиса">
+      <section class="sec">
+        <div class="sec-h"><h2>Алиса</h2></div>
+        <div class="sec-b">
           <div class="f">
             <label for="led-alice-animations">Стандартные анимации</label>
             <SettingSelect id="led-alice-animations" label="Стандартные анимации" value={aliceAnimations} disabled={!!saving}
@@ -193,9 +245,12 @@
               {:else}Джарвис рисует всё сам. Пока играет музыка Алисы, его подсветка может накладываться на её анимацию.{/if}
             </small>
           </div>
-      </Fold>
+        </div>
+      </section>
     {/if}
-    <Fold kind="sec" key="light-ring" title={station2 ? "Световая панель" : "Кольцо"}>
+    <section class="sec">
+      <div class="sec-h"><h2>{station2 ? "Световая панель" : "Кольцо"}</h2></div>
+      <div class="sec-b">
         <div class="f">
           <label for="led-enabled">Подсветка во время разговора</label>
           <SettingSelect id="led-enabled" label="Подсветка во время разговора" value={enabled} disabled={!!saving}
@@ -228,16 +283,20 @@
             {@render autoBrightnessField()}
           {:else}
             <div class="f">
-              <label for="led-moods">Цвет по настроению ответа</label>
-              <SettingSelect id="led-moods" label="Цвет по настроению ответа" value={moodsOn} disabled={!!saving}
+              <label for="led-moods">{S.speaker.model_id === "station3" ? "Эмоции на экране" : "Цвет по настроению ответа"}</label>
+              <SettingSelect id="led-moods" label={S.speaker.model_id === "station3" ? "Эмоции на экране" : "Цвет по настроению ответа"} value={moodsOn} disabled={!!saving}
                 onchange={(next) => toggle(next, "moods", (v) => moodsOn = v)} />
             </div>
           {/if}
         {/if}
-    </Fold>
+        {#if !supportsMusic}{@render lampField()}{/if}
+      </div>
+    </section>
 
     {#if supportsMusic}
-      <Fold kind="sec" key="light-music" title="Музыка">
+      <section class="sec">
+        <div class="sec-h"><h2>Музыка</h2></div>
+        <div class="sec-b">
           <div class="f">
             <label for="led-music">Кольцо в такт музыке</label>
             <SettingSelect id="led-music" label="Кольцо в такт музыке" value={musicLighting} disabled={!!saving}
@@ -294,11 +353,15 @@
                 onchange={(id) => change("music_display", { music_display: id }, () => musicDisplay = id)} />
             </div>
           {/if}
-      </Fold>
+          {@render lampField()}
+        </div>
+      </section>
     {/if}
 
     {#if supportsDisplay}
-      <Fold kind="sec" key="light-screen" title="Экран">
+      <section class="sec">
+        <div class="sec-h"><h2>Экран</h2></div>
+        <div class="sec-b">
           <div class="f">
             <label for="led-eyes">Анимация во время разговора</label>
             <SettingSelect id="led-eyes" label="Анимация во время разговора" value={eyes} disabled={!!saving}
@@ -315,8 +378,9 @@
               <small>{eyeStyle === "wave" ? "Бегущие тирешки вместо глаз, как в версии 0.10.39. " : ""}Проверка длится 3 секунды. Во время разговора свой клип для события заменяет глаза. Во время музыки выберите «Глаза в такт музыке» выше.</small>
             </div>
           {/if}
-      </Fold>
-      <Fold kind="sec" key="light-anim" title="Анимации экрана"><DisplayAnimation /></Fold>
+        </div>
+      </section>
+      <DisplayAnimation />
     {/if}
     {/if}
 </div>
